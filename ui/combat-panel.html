@@ -1,0 +1,157 @@
+<section class="am2-combat-shell" aria-labelledby="amily2_combat_title">
+    <header class="am2-combat-header">
+        <div>
+            <div class="am2-combat-title-line">
+                <h3 id="amily2_combat_title">都市战斗演算</h3>
+                <span class="am2-combat-type3-badge">LoR / LC · 独立引擎</span>
+            </div>
+            <p>支持独立运行（chat_metadata）与 Amily2 表格系统自动联动，整回合确定性原子结算。</p>
+        </div>
+        <button id="amily2_back_to_main_from_combat" class="menu_button small_button" type="button">
+            <i class="fas fa-arrow-left"></i> 返回
+        </button>
+    </header>
+
+    <div id="amily2_combat_access_status" class="am2-combat-notice" role="status" aria-live="polite">
+        正在检测存储模式……
+    </div>
+
+    <fieldset class="settings-group am2-combat-section">
+        <legend><i class="fas fa-table-list"></i> 1. 数据源与初始化</legend>
+        <p class="notes">
+            从当前聊天的用户表读取角色与技能。字段映射只在初始化时使用，角色会复制进一张临时战斗表；不会改写原表，也不会创建长期战斗表。
+        </p>
+        <div class="am2-combat-grid">
+            <label class="am2-combat-field" for="amily2_combat_character_table">
+                <span>战斗角色表</span>
+                <select id="amily2_combat_character_table" class="text_pole" disabled>
+                    <option value="">等待读取表格……</option>
+                </select>
+            </label>
+            <label class="am2-combat-field" for="amily2_combat_skill_table">
+                <span>技能表</span>
+                <select id="amily2_combat_skill_table" class="text_pole" disabled>
+                    <option value="">等待读取表格……</option>
+                </select>
+            </label>
+        </div>
+
+        <div class="am2-combat-source-toolbar">
+            <button id="amily2_combat_source_refresh" class="menu_button small_button" type="button" disabled>
+                <i class="fas fa-arrows-rotate"></i> 重新读取表格
+            </button>
+            <span id="amily2_combat_source_status" class="am2-combat-operation-status" role="status" aria-live="polite">
+                尚未读取数据源。
+            </span>
+        </div>
+
+        <details id="amily2_combat_mapping_details" class="am2-combat-advanced">
+            <summary>字段映射（已自动识别，可手动调整）</summary>
+            <p class="notes">“角色名 / 所属角色 / 技能名 / 结算公式”为必需字段；关联列决定一名角色会取得哪些技能。</p>
+            <div id="amily2_combat_source_mapping" class="am2-combat-mapping-grid">
+                <div class="am2-combat-empty">选择角色表和技能表后显示字段映射。</div>
+            </div>
+        </details>
+
+        <div class="am2-combat-source-heading">
+            <strong>参战角色</strong>
+            <span>至少选择 1 名；阵营仅用于本场临时战斗，不写回原表。</span>
+        </div>
+        <div id="amily2_combat_source_rows" class="am2-combat-source-rows" aria-live="polite">
+            <div class="am2-combat-empty">读取表格后在这里选择参战角色。</div>
+        </div>
+
+        <div class="am2-combat-grid am2-combat-lifecycle-grid">
+            <label class="am2-combat-field" for="amily2_combat_seed">
+                <span>随机种子</span>
+                <input
+                    id="amily2_combat_seed"
+                    class="text_pole"
+                    type="text"
+                    maxlength="256"
+                    autocomplete="off"
+                    disabled
+                    placeholder="留空则由系统生成">
+            </label>
+            <div class="am2-combat-field">
+                <span>生命周期</span>
+                <div class="am2-combat-button-row">
+                    <button id="amily2_combat_start" class="menu_button" type="button" disabled>
+                        <i class="fas fa-play"></i> 初始化战斗
+                    </button>
+                    <button id="amily2_combat_restore" class="menu_button" type="button" disabled>
+                        <i class="fas fa-rotate"></i> 读取本页战局
+                    </button>
+                    <button id="amily2_combat_end" class="menu_button danger_button" type="button" disabled>
+                        <i class="fas fa-flag-checkered"></i> 结束
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <details class="am2-combat-advanced am2-combat-legacy-source">
+            <summary>高级兼容：旧版战斗档案文本</summary>
+            <p class="notes">仅用于已经维护旧格式档案的开发者。正常使用无需复制或编辑这段文本。</p>
+            <label class="am2-combat-field" for="amily2_combat_seed_text">
+                <span>旧版【战斗档案·角色名】文本</span>
+                <textarea
+                    id="amily2_combat_seed_text"
+                    class="text_pole"
+                    maxlength="131072"
+                    rows="10"
+                    spellcheck="false"
+                    disabled
+                    placeholder="粘贴一个或多个旧版战斗档案文本。"></textarea>
+            </label>
+            <button id="amily2_combat_legacy_start" class="menu_button small_button" type="button" disabled>
+                <i class="fas fa-code"></i> 使用旧版文本初始化
+            </button>
+        </details>
+    </fieldset>
+
+    <fieldset class="settings-group am2-combat-section">
+        <legend><i class="fas fa-heart-pulse"></i> 2. 当前战局</legend>
+        <div id="amily2_combat_meta" class="am2-combat-meta">尚未载入战斗。</div>
+        <div id="amily2_combatants" class="am2-combatant-grid" aria-live="polite">
+            <div class="am2-combat-empty">开始或恢复战斗后，这里会显示角色状态。</div>
+        </div>
+    </fieldset>
+
+    <fieldset class="settings-group am2-combat-section">
+        <legend><i class="fas fa-list-ol"></i> 3. 本回合行动</legend>
+        <div class="am2-combat-section-actions">
+            <p class="notes">行动槽按速度排序；目标指向另一个行动槽。高级链用于显式指定同阵营的绕速结算顺序。</p>
+            <button id="amily2_combat_add_slot" class="menu_button small_button" type="button" disabled>
+                <i class="fas fa-plus"></i> 添加行动槽
+            </button>
+        </div>
+        <div id="amily2_combat_slots" class="am2-combat-slot-list">
+            <div class="am2-combat-empty">载入战局后添加行动槽。</div>
+        </div>
+
+        <details class="am2-combat-advanced">
+            <summary>高级：目标链 JSON</summary>
+            <p class="notes">可选。格式为数组；留空或 <code>[]</code> 时，简单互指自动生成拼点链；无法唯一推导时会拒绝结算，需在此显式填写。</p>
+            <textarea
+                id="amily2_combat_chains"
+                class="text_pole"
+                rows="6"
+                spellcheck="false"
+                disabled
+                placeholder='[{"chainId":"chain-1","anchorSlotId":"slot-2","orderedSlotIds":["slot-1"],"clashSlotId":"slot-1"}]'>[]</textarea>
+        </details>
+
+        <div class="am2-combat-resolve-row">
+            <button id="amily2_combat_resolve" class="menu_button" type="button" disabled>
+                <i class="fas fa-dice"></i> 结算整回合
+            </button>
+            <span id="amily2_combat_operation_status" class="am2-combat-operation-status" role="status" aria-live="polite"></span>
+        </div>
+    </fieldset>
+
+    <fieldset class="settings-group am2-combat-section">
+        <legend><i class="fas fa-scroll"></i> 4. 战报</legend>
+        <p class="notes">在“记忆管理 → 自定义记忆块”开启“战斗战报”后，最新结算会随正常记忆结果一并注入，由 RP 主模型描写；不会额外调用模型。</p>
+        <pre id="amily2_combat_report" class="am2-combat-report" tabindex="0">暂无战报。</pre>
+    </fieldset>
+</section>

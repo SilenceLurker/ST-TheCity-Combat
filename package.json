@@ -1,0 +1,20 @@
+{
+  "name": "st-thecity-combat",
+  "version": "0.1.0",
+  "description": "Standalone LoR & LC deterministic combat engine and visual block skill designer for SillyTavern with optional Amily2 TableSystem compatibility",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "node tests/run-tests.mjs"
+  },
+  "keywords": [
+    "sillytavern",
+    "extension",
+    "combat",
+    "lor",
+    "limbus-company",
+    "the-city"
+  ],
+  "author": "Wx-2025",
+  "license": "CC-BY-NC-SA-4.0"
+}

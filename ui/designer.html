@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ST-TheCity-Combat 积木式技能与效果设计器</title>
+    <link rel="stylesheet" href="../assets/designer.css" />
+</head>
+<body class="combat-designer-body">
+    <header class="designer-topbar">
+        <div class="designer-brand">
+            <span id="designer_brand_title">⚔️ TheCity 战斗积木工坊</span>
+            <div class="designer-tabs" id="designer_mode_tabs">
+                <button type="button" class="designer-tab active" data-kind="effect">效果 / 状态 (Effect)</button>
+                <button type="button" class="designer-tab" data-kind="skill_lor">LoR 战斗书页</button>
+                <button type="button" class="designer-tab" data-kind="skill_lc">LC 技能卡</button>
+            </div>
+        </div>
+        <div class="designer-actions">
+            <select id="designer_locale_select" title="Language / 语言">
+                <option value="zh-CN">简体中文</option>
+                <option value="en-US">English</option>
+            </select>
+            <button type="button" class="btn" id="designer_tutorial_btn">📖 新手引导</button>
+            <button type="button" class="btn" id="designer_expr_guide_btn">📘 进阶：表达式</button>
+            <select id="designer_preset_select" title="加载内置预设">
+                <option value="">— 加载内置预设 —</option>
+            </select>
+            <button type="button" class="btn" id="designer_import_btn">导入 JSON</button>
+            <button type="button" class="btn" id="designer_copy_btn">复制成品</button>
+            <button type="button" class="btn btn-primary" id="designer_download_btn">导出 .json 成品</button>
+        </div>
+    </header>
+
+    <main class="designer-main">
+        <!-- 左栏：原子 & 控制流积木工具箱 -->
+        <aside class="designer-col">
+            <div class="col-header">
+                <span>积木工具箱</span>
+                <span style="font-size: 11px; color: var(--text-muted);">拖拽或点击加入</span>
+            </div>
+            <div class="col-scroll" id="designer_palette"></div>
+        </aside>
+
+        <!-- 中栏：全页面拖拉拽编辑画布 -->
+        <section class="designer-col">
+            <div class="col-header">
+                <span id="designer_workspace_title">效果 / 状态工作区</span>
+                <span id="designer_active_slot_hint" style="font-size: 11px; color: var(--text-muted);">当前接收槽：execute</span>
+            </div>
+            <div class="col-scroll" id="designer_workspace"></div>
+        </section>
+
+        <!-- 右栏：实时沙盒试跑 + 成品 JSON -->
+        <aside class="designer-col">
+            <div class="col-header">
+                <span>沙盒试跑 &amp; 成品输出</span>
+                <button type="button" class="btn btn-primary btn-xs" id="designer_run_sandbox">▶ 运行试跑</button>
+            </div>
+            <div class="col-scroll">
+                <div class="workspace-section" id="designer_budget_card">
+                    <div class="workspace-section-header">
+                        <span>都市灾害分级 &amp; 强度预算</span>
+                        <span id="budget_tier_badge" style="padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #2f3446; color: #fff;">传闻</span>
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 6px; gap: 6px;">
+                        <span>强度分：<b id="budget_score">0</b></span>
+                        <span>推荐费用：<b id="budget_suggested_cost">0</b></span>
+                        <button type="button" class="btn btn-xs" id="budget_apply_cost_btn" style="display: none;">采纳推荐费</button>
+                    </div>
+                    <div id="budget_effective_cost" style="font-size: 11px; color: #9ab3f5; margin-bottom: 4px; display: none;"></div>
+                    <div id="budget_squad_notice" style="font-size: 11px; color: #f5c97a; margin-bottom: 4px; display: none;"></div>
+                    <div id="budget_warning" style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;"></div>
+                    <div id="budget_breakdown" style="font-size: 11px; color: var(--text-muted); max-height: 76px; overflow-y: auto; line-height: 1.45;"></div>
+                </div>
+
+                <div class="workspace-section">
+                    <div class="workspace-section-header">
+                        <span>沙盒初始状态 (self / target)</span>
+                    </div>
+                    <div class="form-grid" id="designer_sandbox_inputs">
+                        <div class="form-field">
+                            <label>self.stacks (自身层数)</label>
+                            <input type="number" id="sb_self_stacks" value="5" />
+                        </div>
+                        <div class="form-field">
+                            <label>self.count (LC次数)</label>
+                            <input type="number" id="sb_self_count" value="2" />
+                        </div>
+                        <div class="form-field">
+                            <label>self.resource (光芒/资源)</label>
+                            <input type="number" id="sb_self_resource" value="3" />
+                        </div>
+                        <div class="form-field">
+                            <label>self.handCount (手牌数)</label>
+                            <input type="number" id="sb_self_hand" value="4" />
+                        </div>
+                        <div class="form-field">
+                            <label>target.hp (目标体力)</label>
+                            <input type="number" id="sb_target_hp" value="50" />
+                        </div>
+                        <div class="form-field">
+                            <label>target.stagger (目标混乱)</label>
+                            <input type="number" id="sb_target_stagger" value="30" />
+                        </div>
+                        <div class="form-field">
+                            <label>target.shield (目标护盾)</label>
+                            <input type="number" id="sb_target_shield" value="0" />
+                        </div>
+                        <div class="form-field">
+                            <label>self 充能 / 唯一卡组</label>
+                            <div style="display: flex; gap: 6px; align-items: center;">
+                                <input type="number" id="sb_self_charge" value="5" style="width: 56px;" title="self 充能层数" />
+                                <label style="display: flex; align-items: center; gap: 3px; font-size: 11px; color: var(--text-main);">
+                                    <input type="checkbox" id="sb_self_singleton" checked /> 唯一
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="form-field" style="margin-top: 8px;">
+                        <label>试跑目标区段 / 钩子</label>
+                        <select id="sb_target_hook"></select>
+                    </div>
+                    <div class="sandbox-trace" id="designer_sandbox_trace" style="margin-top: 8px;">
+                        点击「▶ 运行试跑」查看逐步结算轨迹。
+                    </div>
+                    <div class="sandbox-summary" id="designer_sandbox_summary" style="display: none;"></div>
+                </div>
+
+                <div class="workspace-section">
+                    <div class="workspace-section-header">
+                        <span>成品 JSON（世界书 / 平台通用格式）</span>
+                    </div>
+                    <textarea id="designer_json_output" class="json-output" spellcheck="false"></textarea>
+                    <div id="designer_status_banner" class="status-banner ok">校验通过：标准声明式资产</div>
+                </div>
+            </div>
+        </aside>
+    </main>
+
+    <script type="module" src="./designer.js"></script>
+</body>
+</html>
