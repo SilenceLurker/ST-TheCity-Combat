@@ -8,6 +8,8 @@
  */
 
 import { lorDeckLimits, validateDeckBonuses, validateLorDeck } from '../engine/lor-deck.js';
+import { speedPresetFor } from '../engine/lor-speed.js';
+import { assertUniqueLorPassives, lorPassiveGroup } from '../engine/lor-passives.js';
 
 export const CODEX_SCHEMA_VERSION = 1;
 
@@ -47,6 +49,9 @@ export const ASSET_KINDS = Object.freeze({
 });
 
 export const SETUP_HOOKS = Object.freeze([
+    { id: 'onSceneStart', label: '幕开始' },
+    { id: 'onPageEnd', label: '书页结束' },
+    { id: 'onDamageDealt', label: '造成伤害' },
     { id: 'onApply', label: '赋予时 (onApply)' },
     { id: 'onBattleStart', label: '战斗开始 (onBattleStart)' },
     { id: 'onRoundStart', label: '回合开始 / 幕开始 (onRoundStart)' },
@@ -54,6 +59,9 @@ export const SETUP_HOOKS = Object.freeze([
 ]);
 
 export const TRIGGER_EVENTS = Object.freeze([
+    { id: 'onSceneStart', label: '幕开始时 (LoR)' },
+    { id: 'onDamageDealt', label: '造成伤害时 (LoR)' },
+    { id: 'onPageEnd', label: '书页结束时 (LoR)' },
     { id: 'onRollOffenseDie', label: '投掷进攻骰子时 (LoR)' },
     { id: 'onRollDefenseDie', label: '投掷防御骰子时 (LoR)' },
     { id: 'onRollAnyDie', label: '投掷任意战斗骰子时 (LoR)' },
@@ -127,7 +135,7 @@ export const DEFAULT_SQUAD_CAPS = Object.freeze({
 export const ACTOR_TARGETS = Object.freeze([
     'self', 'target', 'all_allies', 'all_enemies', 'lowest_hp_ally', 'random_allies', 'random_enemies',
 ]);
-export const LOR_PAGE_KEYWORDS = Object.freeze(['exhaust', 'fleeting', 'retain', 'singleton', 'equip']);
+export const LOR_PAGE_KEYWORDS = Object.freeze(['exhaust', 'fleeting', 'retain', 'singleton', 'equip', 'ego']);
 const exprField = (key, value) => ({ key, label: key, type: 'expr', default: value });
 const selectField = (key, options, value) => ({ key, label: key, type: 'select', options, default: value });
 const statusFields = [selectField('who', ACTOR_TARGETS, 'target'),
@@ -234,7 +242,7 @@ export const BLOCK_CATALOG = Object.freeze([
             { key: 'timing', label: '生效时机', type: 'select', options: ['this_scene', 'next_scene'], default: 'next_scene' },
             { key: 'statusId', label: '效果名称/ID', type: 'text', default: '流血' },
             { key: 'stacks', label: '层数/强度', type: 'expr', default: '2' },
-            { key: 'count', label: '次数(LC可选)', type: 'expr', default: '0' },
+            { key: 'count', label: '次数（LoR 封印、眩晕填持续幕数）', type: 'expr', default: '0' },
         ],
     },
     {
@@ -326,6 +334,12 @@ export const BLOCK_CATALOG = Object.freeze([
         { key: 'div', label: '分母', type: 'number', default: 1 },
         selectField('round', ['ceil', 'floor', 'round'], 'floor'), selectField('field', ['stacks', 'count'], 'stacks')]),
     atom('triggerStatusNow', 'status', '立即结算指定状态', [...statusFields, exprField('times', '1')]),
+    atom('modifyPageCost', 'character', '修改书页费用', [selectField('who', ['self','target'], 'self'),
+        selectField('scope', ['same_name_in_hand','same_name_all','this_page','all_in_hand'], 'same_name_in_hand'),
+        { key: 'pageName', label: '书页名', type: 'text', default: '' }, exprField('delta', '-1'), exprField('minCost', '0'),
+        selectField('duration', ['this_scene','encounter'], 'encounter')]),
+    atom('setMinSpeedDieInfinite', 'dice', '最低速度骰变为无限', [
+        selectField('who', ['self'], 'self'), selectField('duration', ['this_scene'], 'this_scene')]),
     atom('addPageToHand', 'character', '直接置入手牌', [selectField('who', ACTOR_TARGETS, 'self'),
         { key: 'pageId', label: '书页 ID', type: 'text', default: '' }, exprField('amount', '1')]),
     atom('discardCards', 'character', '丢弃手牌', [selectField('who', ACTOR_TARGETS, 'self'),
@@ -383,7 +397,7 @@ export const BLOCK_CATALOG = Object.freeze([
         ],
     },
 ].map(spec => ({ ...spec, fields: [
-    ...spec.fields.map(field => field.key === 'who' && !['setCounterPersistence', 'destroyRemainingDice'].includes(spec.op)
+    ...spec.fields.map(field => field.key === 'who' && !['setCounterPersistence', 'destroyRemainingDice', 'modifyPageCost', 'setMinSpeedDieInfinite'].includes(spec.op)
         ? { ...field, options: ACTOR_TARGETS } : field),
     ...(spec.fields.some(field => field.key === 'who') ? [exprField('targetCount', '2')] : []),
 ] })));
@@ -451,9 +465,9 @@ export function validateBlock(block, depth = 0, path = 'block') {
         }
     }
     if (spec.isContainer) {
-        normalized.body = validateBlockList(block.body || [], depth + 1, `${path}.body`);
+        normalized.body = validateBlockList(block.body ?? block.then ?? [], depth + 1, `${path}.body`);
         if (block.op === 'if') {
-            normalized.elseBody = validateBlockList(block.elseBody || [], depth + 1, `${path}.elseBody`);
+            normalized.elseBody = validateBlockList(block.elseBody ?? block.else ?? [], depth + 1, `${path}.elseBody`);
         }
     }
     return normalized;
@@ -595,6 +609,9 @@ export function validateCodexAsset(asset) {
         ...base,
         system: 'lor',
         keywords,
+        ...(keywords.includes('ego') || asset.egoConfig !== undefined ? { egoConfig: normalizeEgo(asset.egoConfig) } : {}),
+        ...(asset.pageRules ? { pageRules: validatePageRules(asset.pageRules) } : {}),
+        onPageEnd: validateBlockList(asset.onPageEnd ?? [], 0, 'onPageEnd'),
         costModifierExpr: String(asset.costModifierExpr ?? '').trim(),
         cardRole: asset.cardRole === 'boss_gimmick' ? 'boss_gimmick' : 'player',
         rpDescription: String(asset.rpDescription || '').trim(),
@@ -660,15 +677,92 @@ function equipmentStrings(value = [], field) {
     return value.map(id => id.trim());
 }
 
+function validatePageRules(rules) {
+    const allowed = ['copyOpposingRolls', 'repeatOnKillOrStagger', 'destroyPendingOnHit', 'burstAtEnd',
+        'lastDieTargetsWeakness', 'restoreLightOnKill', 'repeatWithLight'];
+    for (const [key, value] of Object.entries(equipmentObject(rules, 'pageRules'))) {
+        if (!allowed.includes(key) || typeof value !== 'boolean') throw new TypeError('Invalid page rule: ' + key);
+    }
+    return { ...rules };
+}
+
+function normalizeEgo(config = {}) {
+    equipmentObject(config, 'egoConfig');
+    const { scope = 'personal', oncePerEncounter = false, conditionNote = '', conditionExpr = '' } = config;
+    if (!['personal', 'floor'].includes(scope) || typeof oncePerEncounter !== 'boolean'
+        || typeof conditionNote !== 'string' || typeof conditionExpr !== 'string') throw new TypeError('Invalid egoConfig.');
+    return { scope, oncePerEncounter, conditionNote: conditionNote.trim(), conditionExpr: conditionExpr.trim(),
+        unlockEmotionLevel: equipmentInteger(config.unlockEmotionLevel, 1, scope === 'personal' ? 0 : 1, 5, 'unlockEmotionLevel'),
+        cooldownEmotionCoins: equipmentInteger(config.cooldownEmotionCoins, 6, 0, 50, 'cooldownEmotionCoins') };
+}
+
+function lorLoadout(asset, passives) {
+    const ids = (field, limit) => {
+        const list = equipmentStrings(asset[field], field);
+        if (list.length > limit) throw new RangeError(field + ' exceeds ' + limit);
+        return list;
+    };
+    const egoPageIds = ids('egoPageIds', 5);
+    const floorEgoPageIds = ids('floorEgoPageIds', 5);
+    const ego = new Set([...egoPageIds, ...floorEgoPageIds]);
+    if (ego.size !== egoPageIds.length + floorEgoPageIds.length) throw new Error('Duplicate E.G.O. page.');
+    const ordinary = list => {
+        if (list.some(id => ego.has(id))) throw new Error('E.G.O. pages must stay outside the deck.');
+        return list;
+    };
+    const deck = list => validateLorDeck(ordinary(equipmentStrings(list, 'deckPageIds')), lorDeckLimits(passives));
+    const stances = asset.stanceDecks === undefined ? [] : asset.stanceDecks;
+    if (!Array.isArray(stances) || stances.length > 4) throw new RangeError('Invalid stanceDecks.');
+    const seen = new Set();
+    const stanceDecks = stances.map(stance => {
+        const [id, name] = equipmentStrings([stance?.id, stance?.name], 'stance');
+        if (seen.has(id) || ['__proto__', 'prototype', 'constructor'].includes(id)) throw new Error('Invalid stance ID.');
+        seen.add(id);
+        const deckPageIds = deck(stance.deckPageIds);
+        if (!deckPageIds.length) throw new Error('Empty stance deck.');
+        return { id, name, deckPageIds, switchCost: equipmentInteger(stance.switchCost, 0, 0, 9, 'switchCost'),
+            powerBonus: equipmentInteger(stance.powerBonus, 0, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, 'powerBonus') };
+    });
+    return { deckPageIds: deck(asset.deckPageIds), startingHandPageIds: ordinary(ids('startingHandPageIds', 4)),
+        egoPageIds, floorEgoPageIds, stanceDecks };
+}
+
 function equipmentPassives(value = [], isLor = false) {
     if (!Array.isArray(value) || (isLor && value.length > 12)) throw new RangeError('Invalid equipment passive array.');
-    return value.map((passive, index) => {
+    const normalized = value.map((passive, index) => {
         equipmentObject(passive, `passives[${index}]`);
         if (typeof passive.id !== 'string' || !passive.id.trim() || typeof passive.name !== 'string' || !passive.name.trim()) {
             throw new TypeError('A passive requires a non-empty id and name.');
         }
         const result = { id: passive.id.trim(), name: passive.name.trim() };
+        const preset = isLor && speedPresetFor(result);
+        if (preset) passive = { ...passive, ...preset };
+        const group = isLor && lorPassiveGroup(passive);
+        if (group) result.uniqueGroup = group;
+        if (isLor && passive.personalEgoOnly !== undefined) {
+            if (typeof passive.personalEgoOnly !== 'boolean') throw new TypeError('personalEgoOnly must be boolean.');
+            result.personalEgoOnly = passive.personalEgoOnly;
+        }
+        if (isLor && passive.removeStatusOnStagger !== undefined) {
+            if (typeof passive.removeStatusOnStagger !== 'string' || !passive.removeStatusOnStagger.trim()) {
+                throw new TypeError('removeStatusOnStagger requires a status name.');
+            }
+            result.removeStatusOnStagger = passive.removeStatusOnStagger.trim();
+        }
+        if (isLor && passive.permanentBrokenDice !== undefined) {
+            result.permanentBrokenDice = equipmentInteger(passive.permanentBrokenDice, 0, 0, 6, 'permanentBrokenDice');
+        }
         if (isLor) result.cost = equipmentInteger(passive.cost, 0, 0, Number.MAX_SAFE_INTEGER, 'passive.cost');
+        if (isLor && passive.speedDieBonuses !== undefined) {
+            const b = equipmentObject(passive.speedDieBonuses, 'speedDieBonuses');
+            result.speedDieBonuses = { baseBonus: equipmentInteger(b.baseBonus, 0, 0, 6, 'baseBonus'),
+                emotionThreshold: equipmentInteger(b.emotionThreshold, 3, 0, 5, 'emotionThreshold'),
+                bonusAtEmotion: equipmentInteger(b.bonusAtEmotion, 0, 0, 6, 'bonusAtEmotion') };
+        }
+        if (isLor && passive.emotionLimit !== undefined) {
+            result.emotionLimit = equipmentInteger(passive.emotionLimit, 5, 0, 5, 'emotionLimit');
+            result.releaseStatus = String(passive.releaseStatus ?? '');
+        }
         if (isLor && passive.deckBonuses !== undefined) result.deckBonuses = validateDeckBonuses(passive.deckBonuses);
         if (passive.effect !== undefined) {
             if (passive.effect?.kind !== ASSET_KINDS.EFFECT) throw new TypeError('An embedded passive must be an effect asset.');
@@ -683,6 +777,8 @@ function equipmentPassives(value = [], isLor = false) {
         }
         return result;
     });
+    if (isLor) assertUniqueLorPassives(normalized);
+    return normalized;
 }
 
 function validateEquipmentAsset(asset, base) {
@@ -711,7 +807,7 @@ function validateEquipmentAsset(asset, base) {
             passiveCostLimit: equipmentInteger(asset.passiveCostLimit, 8, 0, Number.MAX_SAFE_INTEGER, 'passiveCostLimit'),
             passives,
             exclusivePageIds: equipmentStrings(asset.exclusivePageIds, 'exclusivePageIds'),
-            deckPageIds: validateLorDeck(equipmentStrings(asset.deckPageIds, 'deckPageIds'), lorDeckLimits(passives)),
+            ...lorLoadout(asset, passives),
             lootTable: validateLootTable(asset.lootTable),
         };
     }

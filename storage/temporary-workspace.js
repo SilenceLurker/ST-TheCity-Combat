@@ -43,9 +43,12 @@ const ACTOR_COLUMNS = Object.freeze([
     column('metadataJson', '规则元数据 JSON', { required: true }),
 ]);
 
-export function createCombatTemporaryIds(encounterId) {
+export function createCombatTemporaryIds(encounterId, namespace = 'combat') {
     const normalized = requiredText(encounterId, 'Combat encounterId', 256);
-    const groupId = `combat:${stableHash(normalized)}`;
+    if (typeof namespace !== 'string' || !/^[a-z][a-z0-9-]*$/u.test(namespace)) {
+        throw workspaceError('COMBAT_TEMP_IDS_INVALID', 'Invalid temporary group namespace.');
+    }
+    const groupId = `${namespace}:${stableHash(normalized)}`;
     return Object.freeze({
         groupId,
         actorTableId: `${groupId}:actors`,
@@ -74,6 +77,7 @@ export function createCombatTemporaryMetadata({
         rngCursor: new SeededRandom(normalizedSeed).snapshot(),
         sourceKind: normalizedSourceKind,
         latestReport: null,
+        roundReports: [],
         reportRevision: 0,
     });
 }
@@ -147,6 +151,10 @@ export function normalizeCombatTemporaryMetadata(metadata, groupRevision) {
         rngCursor,
         sourceKind: normalizeSourceKind(metadata.sourceKind),
         latestReport,
+        roundReports: (metadata.roundReports ?? []).slice(-32).map(row => ({
+            round: nonNegativeSafeInteger(row.round, 'Report round'),
+            text: boundedText(row.text, 'Round report', 4096), narrated: row.narrated === true,
+        })),
         reportRevision,
     });
 }
@@ -247,7 +255,7 @@ export function restoreCombatantsFromTemporaryTable(snapshot, ids) {
                 'stagger', 'maxStagger', 'staggered', 'hpResistances', 'staggerResistances',
                 'speedDice', 'speedMin', 'speedMax', 'defenseLevelOffset', 'staggerThresholds',
                 'combatPassives', 'supportPassives', 'counterDice', 'persistCounterDiceThisScene',
-                'statusEffects', 'nextSceneStatuses', 'maxResource', 'sp',
+                'statusEffects', 'nextSceneStatuses', 'maxResource', 'sp', 'staggeredThisScene', 'skipRemainingActions', 'level', 'isPlayer', 'floorId', 'sceneStatuses', 'shield', 'damageDealt',
             ]) {
                 if (extra[key] !== undefined) restored[key] = extra[key];
             }
@@ -392,20 +400,28 @@ export function formatLatestCombatReportMemoryBlock(report) {
 function combatantMetadata(actor) {
     const metadata = isPlainObject(actor.metadata) ? { ...actor.metadata } : {};
     if (actor.lorDeckRules) {
-        const ids = pages => pages.map(page => page.id);
+        const ids = pages => pages.map(p => p.costDelta || p.sceneCostDelta || p.minCost || p.sceneMinCost
+            ? [p.id, p.costDelta ?? 0, p.sceneCostDelta ?? 0, p.minCost ?? 0, p.sceneMinCost ?? 0] : p.id);
+        const stanceDeckStates = Object.fromEntries(Object.entries(actor.deckStates ?? {})
+            .filter(([id]) => id !== actor.activeStanceId)
+            .map(([id, s]) => [id, [ids(s.handPages), ids(s.deck), ids(s.discardPile)]]));
         metadata.theCityLorDeck = {
             version: 1, rules: actor.lorDeckRules, hand: ids(actor.handPages),
             deck: ids(actor.deck), discard: ids(actor.discardPile),
             cardsDrawn: actor.cardsDrawn, cardsDiscarded: actor.cardsDiscarded,
+            activeStanceId: actor.activeStanceId, stanceDecks: actor.stanceDecks, stanceDeckStates,
+            egoPool: actor.egoPool?.map(({ page, ...entry }) => entry),
+            emotionState: actor.emotionState, floorEmotionLevel: actor.floorEmotionLevel,
+            speedDice: actor.speedDice, scenePower: actor.scenePower, baseSpeedDice: actor.baseSpeedDice,
         };
     }
-    if (actor.system === 'lor' || actor.system === 'lc') {
+    if (actor.lorDeckRules || actor.system === 'lor' || actor.system === 'lc') {
         const structured = { system: actor.system };
         for (const key of [
             'stagger', 'maxStagger', 'staggered', 'hpResistances', 'staggerResistances',
             'speedDice', 'speedMin', 'speedMax', 'defenseLevelOffset', 'staggerThresholds',
             'combatPassives', 'supportPassives', 'counterDice', 'persistCounterDiceThisScene',
-            'statusEffects', 'nextSceneStatuses', 'maxResource', 'sp',
+            'statusEffects', 'nextSceneStatuses', 'maxResource', 'sp', 'staggeredThisScene', 'skipRemainingActions', 'level', 'isPlayer', 'floorId', 'sceneStatuses', 'shield', 'damageDealt',
         ]) {
             if (actor[key] !== undefined) structured[key] = cloneJson(actor[key]);
         }
@@ -427,14 +443,35 @@ function restoreLorPiles(actor, saved) {
     if (actor.mode !== COMBAT_MODES.LOR || saved.hand.length > limits.insertLimit
         || limits.handLimit > limits.insertLimit) throw new RangeError('Invalid saved LoR hand.');
     const catalog = new Map(actor.skills.map(page => [page.id, page]));
-    const pages = ids => ids.map(id => {
+    const pages = ids => ids.map(ref => {
+        const [id, costDelta, sceneCostDelta, minCost, sceneMinCost] = Array.isArray(ref) ? ref : [ref];
         if (!catalog.has(id)) throw new Error(`Unknown saved LoR deck page: ${id}`);
-        return cloneJson(catalog.get(id));
+        const copy = cloneJson(catalog.get(id));
+        for (const [key, value] of Object.entries({ costDelta, sceneCostDelta, minCost, sceneMinCost })) {
+            if (value === undefined) continue;
+            if (!Number.isSafeInteger(value)) throw new RangeError('Invalid saved cost.');
+            if (value) copy[key] = value;
+        }
+        return copy;
     });
     actor.lorDeckRules = limits;
     actor.handPages = pages(saved.hand);
     actor.deck = pages(saved.deck);
     actor.discardPile = pages(saved.discard);
+    for (const key of ['emotionState', 'floorEmotionLevel', 'speedDice', 'scenePower', 'baseSpeedDice']) {
+        if (saved[key] !== undefined) actor[key] = saved[key];
+    }
+    if (saved.egoPool) actor.egoPool = saved.egoPool.map(e => ({ ...e, page: pages([e.pageId])[0] }));
+    if (saved.activeStanceId) {
+        actor.activeStanceId = saved.activeStanceId;
+        actor.stanceDecks = saved.stanceDecks;
+        actor.deckStates = Object.fromEntries(saved.stanceDecks.map(({ id }) => {
+            if (id === saved.activeStanceId) return [id, { handPages: actor.handPages, deck: actor.deck, discardPile: actor.discardPile }];
+            const [hand, deck, discard] = saved.stanceDeckStates[id];
+            if (hand.length > limits.insertLimit) throw new RangeError('Invalid saved stance hand.');
+            return [id, { handPages: pages(hand), deck: pages(deck), discardPile: pages(discard) }];
+        }));
+    }
     actor.cardsDrawn = nonNegativeSafeInteger(saved.cardsDrawn, 'LoR draws');
     actor.cardsDiscarded = nonNegativeSafeInteger(saved.cardsDiscarded, 'LoR discards');
     syncLorPiles(actor);
@@ -601,7 +638,7 @@ function normalizeIds(ids) {
     }
     const groupId = requiredText(ids.groupId, 'Combat temporary groupId', 160);
     const actorTableId = requiredText(ids.actorTableId, 'Combat actor tableId', 220);
-    if (!groupId.startsWith('combat:') || actorTableId !== `${groupId}:actors`) {
+    if (!/^[a-z][a-z0-9-]*:[a-z0-9]+$/u.test(groupId) || actorTableId !== `${groupId}:actors`) {
         throw workspaceError(
             'COMBAT_TEMP_IDS_INVALID',
             'Combat temporary IDs do not use the required namespace.',

@@ -17,7 +17,9 @@ import {
 } from './temporary-workspace.js';
 
 export const THECITY_COMBAT_BUS_PLUGIN_NAME = 'TheCityCombat';
-const COMBAT_GROUP_NAMESPACE = 'combat';
+export function deriveBusOwnerNamespace(caller) {
+    return String(caller ?? '').trim().replace(/System$/u, '').replace(/([a-z0-9])([A-Z])/gu, '$1-$2').toLowerCase();
+}
 const PERSISTENT_SUMMARY_TABLE_ID = 'thecity_combat_round_history';
 
 function createBusStorageError(code, message) {
@@ -37,6 +39,7 @@ export function createAmily2BusStorageAdapter({
     retryAttempts = 10,
     retryDelayMs = 40,
 } = {}) {
+    const groupNamespace = deriveBusOwnerNamespace(pluginName);
     let registeredContext = null;
     let registeredBusRef = null;
     let historyTableRegistered = false;
@@ -139,6 +142,7 @@ export function createAmily2BusStorageAdapter({
             }
         },
 
+        getWorkspaceNamespace() { return groupNamespace; },
         getCapabilities() {
             const bus = resolveBus();
             const tableApi = bus ? bus.query('TableSystem') : null;
@@ -164,7 +168,7 @@ export function createAmily2BusStorageAdapter({
 
         async readActiveWorkspace(chatScope) {
             const groups = await callTableService('listTemporaryGroups', {
-                namespace: COMBAT_GROUP_NAMESPACE,
+                namespace: groupNamespace,
                 expectedChatId: chatScope.chatId,
             });
             if (!Array.isArray(groups) || groups.length === 0) return null;
@@ -176,7 +180,7 @@ export function createAmily2BusStorageAdapter({
             }
             const group = groups[0];
             const metadata = normalizeCombatTemporaryMetadata(group.metadata, group.revision);
-            const ids = createCombatTemporaryIds(metadata.encounterId);
+            const ids = createCombatTemporaryIds(metadata.encounterId, groupNamespace);
             if (group.groupId !== ids.groupId) {
                 throw createBusStorageError('COMBAT_TEMP_GROUP_ID_MISMATCH', '临时战斗 GROUP 与战斗 ID 不匹配。');
             }

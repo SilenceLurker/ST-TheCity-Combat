@@ -157,13 +157,14 @@
                 <i class="fas fa-plus"></i> 添加行动槽
             </button>
         </div>
+        <div id="amily2_combat_lor" class="am2-combat-slot-list" aria-live="polite"></div>
         <div id="amily2_combat_slots" class="am2-combat-slot-list">
             <div class="am2-combat-empty">载入战局后添加行动槽。</div>
         </div>
 
         <details class="am2-combat-advanced">
             <summary>高级：目标链 JSON</summary>
-            <p class="notes">可选。格式为数组；留空或 <code>[]</code> 时，简单互指自动生成拼点链；无法唯一推导时会拒绝结算，需在此显式填写。</p>
+            <p class="notes">可选。格式为数组；留空或 <code>[]</code> 时，互指优先拼点，其余由更快的速度骰拦截。</p>
             <textarea
                 id="amily2_combat_chains"
                 class="text_pole"
@@ -183,7 +184,12 @@
 
     <fieldset class="settings-group am2-combat-section">
         <legend><i class="fas fa-scroll"></i> 4. 战报</legend>
-        <p class="notes">在“记忆管理 → 自定义记忆块”开启“战斗战报”后，最新结算会随正常记忆结果一并注入，由 RP 主模型描写；不会额外调用模型。</p>
+        <div class="am2-combat-section-actions">
+            <button type="button" class="menu_button" id="amily2_combat_push" data-lor="push"></button>
+            <button type="button" class="menu_button" id="amily2_combat_end_push" data-lor="endPush"></button>
+            <button type="button" class="menu_button" id="amily2_combat_retreat" data-lor="retreat"></button>
+            <label><input type="checkbox" id="amily2_combat_auto_push"><span data-lor="autoPush"></span></label>
+        </div>
         <pre id="amily2_combat_report" class="am2-combat-report" tabindex="0">暂无战报。</pre>
     </fieldset>
 </section>

@@ -10,6 +10,7 @@ import {
 import { createCombatRuntimeService } from '../runtime/CombatRuntimeService.js';
 import {
     EXTERNAL_COMBAT_EVENTS,
+    buildExternalSettlementPayload,
     createExternalCombatBridge,
     normalizeExternalCombatants,
 } from '../runtime/external-bridge.js';
@@ -170,6 +171,31 @@ test('normalizeExternalCombatants scales extreme MVU HP while preserving ratio a
     assert.equal(combatants[0].skills[0].id, 'test.custom_lor_slash');
     assert.ok(combatants[1].skills.length > 0);
     assert.equal(metaMap.get('p1').originalMaxHp, 3000);
+});
+
+test('real LoR pages preserve native stats and the external scale across a serialized restore', () => {
+    const load = (maxHp, maxStagger) => ({ activeKeyPage: { maxHp, maxStagger },
+        lorSkills: [{ kind: 'skill_lor', id: 'p', name: 'test', dice: [{ min: 1, max: 1 }] }] });
+    const start = (hp = 3890, hpScaling = 'auto') => normalizeExternalCombatants({ hpScaling,
+        units: [{ isPlayer: true, id: 'a', name: '默心', hp, maxHp: 3890, maxStagger: 200 },
+            { id: 'b', name: 'Gebura', hp: 120, maxHp: 120 }],
+        lorebookLoadouts: { persona: load(130, 70), byName: { Gebura: load(150, 85) } } });
+    assert.deepEqual(start().combatants.map(a => [a.hp, a.maxHp, a.stagger, a.maxStagger]), [[130, 130, 70, 70], [150, 150, 85, 85]]);
+    const units = [{ id: 'a', name: 'A', level: 90 }, { id: 'b', name: 'B', attackLevel: 1, defenseLevel: 1 }];
+    for (const mode of ['lor', 'lc']) {
+        const [a, b] = normalizeExternalCombatants({ units, mode }).combatants;
+        const level = mode === 'lor' ? 1 : 90;
+        assert.deepEqual([a.attackLevel, a.defenseLevel, b.attackLevel, b.defenseLevel], [level, level, 1, 1]);
+    }
+    const wounded = start(1945);
+    assert.equal(wounded.metaMap.get('a').hpSource, 'key_page');
+    assert.equal(wounded.combatants[0].hp, 65);
+    wounded.combatants[0].stagger = 35;
+    const [result] = buildExternalSettlementPayload(JSON.parse(JSON.stringify({ combatants: wounded.combatants }))).units;
+    assert.deepEqual([result.mappedOriginalHp, result.mappedOriginalStagger], [1945, 100]);
+    assert.equal(start(0).combatants[0].hp, 0);
+    assert.equal(start(1945, 'none').combatants[0].hp, 1945);
+    assert.equal(start(1945, 'compress').combatants[0].maxHp, 248);
 });
 
 test('createExternalCombatBridge runs full LoR lifecycle and emits proportional settlement events', async () => {

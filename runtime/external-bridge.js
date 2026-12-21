@@ -7,13 +7,16 @@
  * lorebook loadouts (9000..9198) and emitting proportional settlement events.
  */
 
+import { lorPageIds } from '../engine/lor-deck.js';
 import { COMBAT_MODES } from '../engine/combatant.js';
 import { buildCombatantFromLoadout } from '../codex/lorebook-binding.js';
 import { BUILTIN_CODEX_PRESETS } from '../codex/presets.js';
 import { convertMoonSkillToLcAsset } from '../codex/external-importer.js';
+import { moonEncounterMetadata, readMoonWorld } from './moon-library.js';
 
 export const EXTERNAL_COMBAT_EVENTS = Object.freeze({
     STARTED: 'thecity_combat:started',
+    HANDOFF_TO_CHAT: 'thecity_combat:handoff_to_chat',
     ROUND_RESOLVED: 'thecity_combat:round_resolved',
     SETTLED: 'thecity_combat:settled',
 });
@@ -62,12 +65,14 @@ function fallbackPresetLoadout(system, label) {
     const cloned = JSON.parse(JSON.stringify(BUILTIN_CODEX_PRESETS));
     if (system === 'lor') {
         return {
+            isFallbackPreset: true,
             ownerName: label,
             activeKeyPage: cloned.find(item => item.id === 'lor.key_page.fixer_demo') || null,
             lorSkills: cloned.filter(item => item.kind === 'skill_lor'),
         };
     }
     return {
+        isFallbackPreset: true,
         ownerName: label,
         activeIdentity: cloned.find(item => item.id === 'lc.identity.sinner_demo') || null,
         lcSkills: cloned.filter(item => item.kind === 'skill_lc'),
@@ -119,6 +124,13 @@ const KNOWN_CHARACTER_ALIASES = Object.freeze([
 
 function normalizeAliasToken(value) {
     return String(value ?? '').trim().toLowerCase();
+}
+
+const blackSilenceName = /漆黑噤默|black[ _-]*silence/i;
+const rolandName = /罗兰|\broland\b/i;
+
+function isBlackSilenceCore(core) {
+    return [core?.id, core?.name, ...(core?.tags ?? [])].some(value => blackSilenceName.test(value));
 }
 
 function extractCoreTokens(coreAsset) {
@@ -175,7 +187,7 @@ export function buildNamedLoadoutIndex(assets = [], system = 'lor') {
             if (!genericAssistantCore) genericAssistantCore = core;
             continue;
         }
-        specificEntries.push({ core, tokens: extractCoreTokens(core) });
+        specificEntries.push({ core, tokens: extractCoreTokens(core), blackSilence: isLor && isBlackSilenceCore(core) });
     }
 
     function assembleLoadout(core, ownerName) {
@@ -185,8 +197,7 @@ export function buildNamedLoadoutIndex(assets = [], system = 'lor') {
             if (typeof id === 'string' && id && !pageIds.includes(id)) pageIds.push(id);
         };
         if (isLor) {
-            for (const id of Array.isArray(core.deckPageIds) ? core.deckPageIds : []) pushUnique(id);
-            for (const id of Array.isArray(core.exclusivePageIds) ? core.exclusivePageIds : []) pushUnique(id);
+            for (const id of lorPageIds(core)) pushUnique(id);
             const lorSkills = pageIds.map(id => skillsById.get(id)).filter(Boolean);
             if (!lorSkills.length) return null;
             return { ownerName, activeKeyPage: core, lorSkills };
@@ -200,7 +211,7 @@ export function buildNamedLoadoutIndex(assets = [], system = 'lor') {
     return {
         coreCount: cores.length,
         skillCount: skillsById.size,
-        find(unitName) {
+        find(unitName, { blackSilenceUnlocked } = {}) {
             const target = normalizeAliasToken(unitName);
             if (!target) return null;
             // Assistant librarians often include the floor name (e.g. "语言层助理司书甲"),
@@ -210,7 +221,17 @@ export function buildNamedLoadoutIndex(assets = [], system = 'lor') {
             }
             let bestCore = null;
             let bestScore = 0;
+            const useGloves = isLor && (blackSilenceName.test(target) || rolandName.test(target))
+                && (blackSilenceUnlocked === true || (blackSilenceUnlocked === undefined && blackSilenceName.test(target)));
+            if (useGloves) {
+                for (const entry of specificEntries) {
+                    if (!entry.blackSilence) continue;
+                    const loadout = assembleLoadout(entry.core, String(unitName).trim());
+                    if (loadout && lorPageIds(entry.core).every(id => skillsById.has(id))) return loadout;
+                }
+            }
             for (const entry of specificEntries) {
+                if (entry.blackSilence) continue;
                 for (const tok of entry.tokens) {
                     if (!tok) continue;
                     if (target === tok) {
@@ -225,7 +246,9 @@ export function buildNamedLoadoutIndex(assets = [], system = 'lor') {
             if (!bestCore && target.includes('司书') && genericAssistantCore) {
                 bestCore = genericAssistantCore;
             }
-            return bestCore ? assembleLoadout(bestCore, String(unitName || bestCore.name).trim()) : null;
+            const loadout = bestCore && assembleLoadout(bestCore, String(unitName || bestCore.name).trim());
+            if (loadout && useGloves) loadout.warning = '缺少完整的漆黑噤默配置，暂用「' + bestCore.name + '」。';
+            return loadout;
         },
     };
 }
@@ -279,6 +302,7 @@ export function normalizeExternalCombatants({
     mode = 'lor',
     units = [],
     lorebookLoadouts = {},
+    metadata = {},
     hpScaling = 'auto',
 } = {}) {
     const system = normalizeSystem(mode);
@@ -338,12 +362,13 @@ export function normalizeExternalCombatants({
         };
 
         let loadout = null;
+        const blackSilenceUnlocked = raw?.blackSilenceUnlocked ?? metadata?.blackSilenceUnlocked;
         if (isPlayer && hasLoadoutSkills(lorebookLoadouts?.persona, system)) {
             loadout = lorebookLoadouts.persona;
         } else if (!isPlayer && hasLoadoutSkills(lorebookLoadouts?.byName?.[name], system)) {
             loadout = lorebookLoadouts.byName[name];
         } else if (!isPlayer && namedIndex) {
-            const matched = namedIndex.find(name);
+            const matched = namedIndex.find(name, { blackSilenceUnlocked });
             if (hasLoadoutSkills(matched, system)) {
                 loadout = matched;
             }
@@ -353,6 +378,7 @@ export function normalizeExternalCombatants({
             && !isPlayer
             && faction === '敌方'
             && !enemyMatchedCharLoadout
+            && (system !== 'lor' || !isBlackSilenceCore(lorebookLoadouts?.character?.activeKeyPage))
             && hasLoadoutSkills(lorebookLoadouts?.character, system)
         ) {
             loadout = lorebookLoadouts.character;
@@ -372,17 +398,20 @@ export function normalizeExternalCombatants({
 
         const actor = buildCombatantFromLoadout({ id, name, faction, system, loadout });
         const hasKeyPage = Boolean(system === 'lor' && loadout?.activeKeyPage);
-        actor.hp = scaledHp.hp;
-        actor.maxHp = scaledHp.maxHp;
-        actor.attackLevel = attackLevel;
-        actor.defenseLevel = defenseLevel;
+        const useKey = hasKeyPage && !loadout.isFallbackPreset && !['compress', 'none'].includes(hpScaling);
+        actor.maxHp = useKey ? Math.max(1, Math.round(actor.maxHp)) : scaledHp.maxHp;
+        actor.hp = useKey ? (originalHp > 0 ? Math.max(1, Math.round(actor.maxHp * originalHp / originalMaxHp)) : 0) : scaledHp.hp;
+        if (system === 'lor') actor.floorId = String(raw?.floorId ?? raw?.楼层 ?? '');
+        actor.attackLevel = system === 'lor' ? 1 : attackLevel;
+        actor.defenseLevel = system === 'lor' ? 1 : defenseLevel;
         if (hasCustomResistances(rawHpRes) || !hasKeyPage) {
             actor.hpResistances = hpResistances;
         }
         if (statuses.length > 0) actor.statuses = statuses;
 
         if (system === 'lor') {
-            const scaledMaxStagger = Math.max(20, Math.min(180, Math.round(scaledHp.maxHp * 0.55)));
+            const scaledMaxStagger = useKey ? Math.max(1, Math.round(actor.maxStagger))
+                : hpScaling === 'none' ? originalMaxStagger : Math.max(20, Math.min(180, Math.round(scaledHp.maxHp * 0.55)));
             const staggerRemainingRatio = originalMaxStagger > 0
                 ? Math.max(0, Math.min(1, (originalMaxStagger - Math.min(originalMaxStagger, originalStagger)) / originalMaxStagger))
                 : 1;
@@ -410,8 +439,11 @@ export function normalizeExternalCombatants({
             originalMaxHp,
             originalStagger,
             originalMaxStagger,
-            scaled: scaledHp.scaled,
+            scaled: actor.maxHp !== originalMaxHp,
+            hpSource: useKey ? 'key_page' : scaledHp.scaled ? 'compressed' : 'external',
+            ...(loadout?.warning ? { loadoutWarning: loadout.warning } : {}),
         });
+        actor.metadata = { ...actor.metadata, theCityExternal: { ...metaMap.get(id) } };
 
         return actor;
     });
@@ -432,7 +464,7 @@ export function buildExternalSettlementPayload(
         : (Array.isArray(fallbackCombatants) ? fallbackCombatants : []);
 
     const units = sourceCombatants.map(actor => {
-        const meta = metaMap.get(actor.id) || {
+        const meta = actor.metadata?.theCityExternal ?? metaMap.get(actor.id) ?? {
             id: actor.id,
             name: actor.name,
             isPlayer: actor.faction === '我方',
@@ -482,6 +514,9 @@ export function buildExternalSettlementPayload(
         round: Number(encounterDto?.round ?? encounterDto?.currentRound ?? 0),
         revision: Number(encounterDto?.revision ?? 0),
         ended: Boolean(ended),
+        outcome: encounterDto?.outcome ?? (ended ? 'settled' : 'round'),
+        battleActive: !ended,
+        战斗: { 进行中: !ended },
         reportText: String(reportText || '').trim(),
         units,
         timestamp: Date.now(),
@@ -493,6 +528,7 @@ export function buildExternalSettlementPayload(
  */
 export function createExternalCombatBridge({
     service,
+    readLibraryWorld = readMoonWorld,
     getLorebookHost = () => null,
     openPanel = async () => false,
     refreshPanel = () => {},
@@ -501,14 +537,19 @@ export function createExternalCombatBridge({
     let activeMetaMap = new Map();
     let lastSystem = 'lor';
 
-    const emit = (eventName, detail) => {
+    const emit = async (eventName, detail) => {
+        const writes = [];
+        Object.defineProperty(detail, 'waitUntil', { enumerable: false, configurable: true,
+            value: promise => writes.push(Promise.resolve(promise)) });
         if (typeof dispatchEvent === 'function') {
             try {
-                dispatchEvent(eventName, detail);
+                await dispatchEvent(eventName, detail);
             } catch {
                 // Event listener failures must not break combat lifecycle.
             }
         }
+        delete detail.waitUntil;
+        await Promise.all(writes);
     };
 
     async function readLorebookLoadouts(system) {
@@ -571,6 +612,8 @@ export function createExternalCombatBridge({
 
             const system = normalizeSystem(mode);
             lastSystem = system;
+            if (system === 'lor') metadata = moonEncounterMetadata(metadata, units, readLibraryWorld,
+                unit => normalizeFaction(unit.faction ?? unit.阵营, unit.isPlayer));
 
             if (forceReplace) {
                 const existing = await service.restoreEncounter({}).catch(() => null);
@@ -587,15 +630,19 @@ export function createExternalCombatBridge({
                 mode: system,
                 units,
                 lorebookLoadouts,
+                metadata,
                 hpScaling,
             });
-            activeMetaMap = normalized.metaMap;
 
+            if (metadata?.floorId) {
+                for (const actor of normalized.combatants) actor.floorId ||= String(metadata.floorId);
+            }
             const options = {};
             if (seed) options.seed = String(seed);
             if (encounterId) options.encounterId = String(encounterId);
 
             const encounter = await service.startEncounterFromLoadouts(normalized.combatants, options);
+            activeMetaMap = normalized.metaMap;
 
             if (openUi) {
                 await openPanel({ mode: system });
@@ -609,7 +656,7 @@ export function createExternalCombatBridge({
                 metaCount: activeMetaMap.size,
                 metadata,
             };
-            emit(EXTERNAL_COMBAT_EVENTS.STARTED, payload);
+            await emit(EXTERNAL_COMBAT_EVENTS.STARTED, payload);
             return payload;
         },
 
@@ -631,7 +678,7 @@ export function createExternalCombatBridge({
                 reportText,
                 ended: false,
             });
-            emit(EXTERNAL_COMBAT_EVENTS.ROUND_RESOLVED, payload);
+            await emit(EXTERNAL_COMBAT_EVENTS.ROUND_RESOLVED, payload);
             return payload;
         },
 
@@ -643,7 +690,7 @@ export function createExternalCombatBridge({
                 fallbackCombatants: lastCombatants,
             });
             activeMetaMap = new Map();
-            emit(EXTERNAL_COMBAT_EVENTS.SETTLED, payload);
+            await emit(EXTERNAL_COMBAT_EVENTS.SETTLED, payload);
             return payload;
         },
     };

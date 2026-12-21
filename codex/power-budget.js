@@ -44,6 +44,7 @@ const HOOK_RELIABILITY_WEIGHTS = Object.freeze({
     onEvadeSuccess: 0.72,
     onBlockSuccess: 0.72,
     onOneSided: 0.72,
+    onPageEnd: 1,
     onClashLose: 0.45,
     onTailsHit: 0.45,
     onClashDraw: 0.45,
@@ -62,7 +63,7 @@ function estimateDestructionCount(expression = '1') {
 
 const floorRule = (id, tierId, reason, matches) => Object.freeze({ id, tierId, reasonKey: `budget.tier_floor_reasons.${id}`, reason, matches });
 // Scene-wide rule changes are identified by their mechanics, not the equip keyword.
-const changesSceneRules = node => node.op === 'setCounterPersistence' || node.persistCounterDiceThisScene === true;
+const changesSceneRules = node => ['setCounterPersistence', 'setMinSpeedDieInfinite'].includes(node.op) || node.persistCounterDiceThisScene === true;
 // Match the schema's default of 1 Light. Temporary discounts do not change a page's tier.
 const printedLorCost = asset => Math.max(0, Math.trunc(Number(asset.cost ?? 1)));
 export const MECHANIC_TIER_FLOORS = Object.freeze([
@@ -72,7 +73,7 @@ export const MECHANIC_TIER_FLOORS = Object.freeze([
     floorRule('next_three', 'impuritas_civitatis', 'destroyTargetNextDie：一次破坏至少 3 颗后续骰子', node => node.op === 'destroyTargetNextDie' && estimateDestructionCount(node.count) >= 3),
     floorRule('current', 'star_of_the_city', 'destroyTargetCurrentDie：无效化当前拼点骰子', node => node.op === 'destroyTargetCurrentDie'),
     floorRule('next', 'star_of_the_city', 'destroyTargetNextDie：破坏后续骰子', node => node.op === 'destroyTargetNextDie'),
-    floorRule('counter_persistence', 'star_of_the_city', 'setCounterPersistence：本幕改变反击骰消耗规则', changesSceneRules),
+    floorRule('counter_persistence', 'star_of_the_city', '本幕改变反击骰消耗或速度规则', changesSceneRules),
     floorRule('mass', 'urban_nightmare', 'mass/all_enemies：群体攻击机制', node => ['mass_individual', 'mass_summation'].includes(node.range)
         || (node.who === 'all_enemies' && ['dealHpDamage', 'dealStaggerDamage'].includes(node.op))
         || (node.kind === 'skill_lc' && Number(node.attackWeight) > 1)),
@@ -292,6 +293,14 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                     + Math.max(0, estimateNumericExpr(block.maxDelta, 2))) * 2.5 * multiplier;
                 recordDelta(delta);
                 notes.push(`骰子上下限修正 (+${delta.toFixed(1)})`);
+                break;
+            }
+            case 'modifyPageCost':
+            case 'setMinSpeedDieInfinite': {
+                const delta = multiplier * (block.op === 'modifyPageCost'
+                    ? Math.abs(estimateNumericExpr(block.delta, -1)) * (block.duration === 'encounter' ? 14 : 7) : 28);
+                recordDelta(delta);
+                notes.push(block.op + ' (+' + delta.toFixed(1) + ')');
                 break;
             }
             case 'setCounterPersistence': {
@@ -536,7 +545,7 @@ export function evaluateAssetPowerBudget(asset) {
             }
         }
 
-        for (const key of ['onUse', 'onCombatStart', 'onDiscard', 'onOneSided']) {
+        for (const key of ['onUse', 'onCombatStart', 'onDiscard', 'onOneSided', 'onPageEnd']) {
             const weight = HOOK_RELIABILITY_WEIGHTS[key] ?? 1.0;
             const hookScore = scoreBlockList(asset[key], weight, caps, { hookName: key, fullMultiplier: 1 });
             positiveTotal += hookScore.positive;

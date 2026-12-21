@@ -1,4 +1,6 @@
+import { evaluateSafeExpression } from '../codex/safe-expression.js';
 import { SeededRandom, createSeededRandomTransaction } from './random.js';
+import { assertUniqueLorPassives } from './lor-passives.js';
 
 export const LOR_DECK_LIMITS = Object.freeze({
     deckSize: 9, copies: 3, openingHand: 4, drawPerScene: 1, handLimit: 8, insertLimit: 10,
@@ -17,6 +19,7 @@ export function validateDeckBonuses(value) {
 }
 
 export function lorDeckLimits(passives = []) {
+    assertUniqueLorPassives(passives);
     const limits = { ...LOR_DECK_LIMITS };
     for (const passive of passives) {
         if (passive?.deckBonuses === undefined) continue;
@@ -121,6 +124,7 @@ export function insertLorPages(actor, page, requested) {
     const held = hand?.length ?? actor.handCount ?? 0;
     const amount = Math.min(remainingSlots(actor, 'insertLimit'), Math.max(0, Math.trunc(requested)));
     if (!amount) return 0;
+    if (page && (isEgoPage(page) || actor.egoPool?.some(e => e.pageId === page.id))) throw new Error('Cannot insert an E.G.O. page.');
     if (!page?.id) throw new TypeError('A known LoR page is required for insertion.');
     if (hand || held === 0) {
         const dest = hand ?? (actor.handPages = []);
@@ -130,26 +134,179 @@ export function insertLorPages(actor, page, requested) {
     return amount;
 }
 
-export function startLorDeck(actor, { deckPageIds, passives = [] }, rng) {
-    if (!Array.isArray(deckPageIds) || deckPageIds.some(id => typeof id !== 'string')) {
-        throw new TypeError('deckPageIds must be an array of page IDs.');
+export function lorPageIds(key = {}) {
+    return [...(key?.deckPageIds ?? []), ...(key?.exclusivePageIds ?? []), ...(key?.startingHandPageIds ?? []),
+        ...(key?.stanceDecks ?? []).flatMap(s => s.deckPageIds), ...(key?.egoPageIds ?? []), ...(key?.floorEgoPageIds ?? [])];
+}
+
+export const isEgoPage = page => Boolean(page.egoConfig || page.keywords?.includes('ego'));
+
+export function buildEgoPool(key, catalog) {
+    return [...(key?.egoPageIds ?? []), ...(key?.floorEgoPageIds ?? [])].map(pageId => {
+        const page = catalog.get(pageId);
+        if (!page) throw new Error('Unknown E.G.O. page: ' + pageId);
+        const floor = key.floorEgoPageIds?.includes(pageId);
+        if (floor && page.egoConfig?.scope !== 'floor') throw new TypeError('Expected a floor E.G.O. page.');
+        return { pageId, page, scope: 'personal', unlockEmotionLevel: 1, cooldownEmotionCoins: 6,
+            oncePerEncounter: false, ...page.egoConfig, cooldownRemaining: 0, usedCount: 0 };
+    });
+}
+
+function expressionActor(actor) {
+    return { ...actor, resource: lorLight(actor), emotionLevel: actor.emotionState?.level ?? actor.emotionLevel ?? 0,
+        isPhilosophyFloor: ['philosophy', '哲学层'].includes(actor.floorId),
+        statuses: actor.statusEffects ?? actor.statuses };
+}
+
+// Keep shared entries synchronized for the team even when their owner cannot cast them.
+export function canUseEgoScope(entry, actor) {
+    return entry.scope !== 'floor' || !actor.passives?.some(p => p.personalEgoOnly);
+}
+
+export function isEgoPageAvailable(entry, emotionLevel, actor = {}) {
+    return canUseEgoScope(entry, actor) && emotionLevel >= entry.unlockEmotionLevel && entry.cooldownRemaining === 0
+        && !(entry.oncePerEncounter && entry.usedCount > 0)
+        && (!entry.conditionExpr || Boolean(evaluateSafeExpression(entry.conditionExpr, { self: expressionActor(actor) })));
+}
+
+export function tickEgoCooldowns(egoPool, coinsGained = 1) {
+    if (!Number.isSafeInteger(coinsGained) || coinsGained < 0) throw new RangeError('Invalid emotion coin count.');
+    return egoPool.map(entry => entry.cooldownRemaining > 0
+        ? { ...entry, cooldownRemaining: Math.max(0, entry.cooldownRemaining - coinsGained) } : entry);
+}
+
+export function markEgoPageUsed(egoPool, pageId) {
+    return egoPool.map(entry => entry.pageId === pageId ? { ...entry, usedCount: entry.usedCount + 1,
+        cooldownRemaining: entry.cooldownEmotionCoins } : entry);
+}
+
+// Floor pages are projected onto each ally's selectable catalog. Synchronize by faction and page ID.
+export function syncFloorEgo(actors) {
+    const teams = new Map();
+    for (const actor of actors) {
+        if (!actor.lorDeckRules) continue;
+        if (!teams.has(actor.faction)) teams.set(actor.faction, []);
+        teams.get(actor.faction).push(actor);
     }
-    deckPageIds = deckPageIds.map(id => id.trim());
+    for (const team of teams.values()) {
+        const living = team.filter(a => a.hp > 0);
+        const level = Math.floor(living.reduce((n, a) => n + (a.emotionState?.level ?? 0), 0) / (living.length || 1));
+        const shared = new Map();
+        for (const actor of team) for (const entry of actor.egoPool ?? []) {
+            if (entry.scope === 'floor') shared.set(entry.pageId, entry);
+        }
+        for (const actor of team) {
+            if (!shared.size) continue;
+            actor.floorEmotionLevel = level;
+            actor.egoPool = (actor.egoPool ?? []).filter(e => e.scope !== 'floor');
+            for (const entry of shared.values()) {
+                if (actor.egoPool.some(e => e.pageId === entry.pageId)) throw new Error('Conflicting E.G.O. scopes.');
+                actor.egoPool.push(structuredClone(entry));
+                if (!actor.skills.some(p => p.id === entry.pageId)) actor.skills.push(structuredClone(entry.page));
+            }
+        }
+    }
+}
+
+export const lorLight = actor => Number(actor.resource?.value ?? actor.resource ?? 0);
+export function setLorLight(actor, light) {
+    if (!Number.isSafeInteger(light) || light < 0) throw new RangeError('Insufficient Light.');
+    actor.resource = typeof actor.resource === 'object' && actor.resource
+        ? { ...actor.resource, value: light, raw: actor.resource.type + ':' + light } : light;
+}
+
+export function getEffectivePageCost(page, actor = {}, state = {}) {
+    const adjustment = page.costModifierExpr
+        ? Math.trunc(evaluateSafeExpression(page.costModifierExpr, { ...state, self: expressionActor(actor) })) : 0;
+    const cost = Math.max(0, page.minCost ?? 0, page.sceneMinCost ?? 0,
+        (page.cost ?? 0) + (page.costDelta ?? 0) + (page.sceneCostDelta ?? 0) + adjustment);
+    if (!Number.isSafeInteger(cost)) throw new RangeError('Invalid LoR page cost.');
+    return cost;
+}
+
+const piles = ['handPages', 'deck', 'discardPile'];
+const snapshot = actor => Object.fromEntries(piles.map(key => [key, actor[key]]));
+
+export function applyPageCostDelta(actor, { scope = 'same_name_in_hand', pageName, pageId, delta,
+    minCost = 0, duration = 'encounter' }) {
+    const scene = duration === 'this_scene';
+    const key = scene ? 'sceneCostDelta' : 'costDelta';
+    const floor = scene ? 'sceneMinCost' : 'minCost';
+    const result = { ...actor };
+    let found = false;
+    for (const pile of ['lorReservedPages', ...piles]) {
+        if (!actor[pile] || (pile !== 'handPages' && !['same_name_all', 'this_page'].includes(scope))) continue;
+        result[pile] = actor[pile].map((page, i) => {
+            // Discount other copies, leaving the source instance at its prior price.
+            if (scope === 'same_name_all' && pile === 'lorReservedPages' && i === actor.currentPageIndex) return page;
+            if (scope === 'this_page') {
+                if (found || (actor.currentPageIndex !== undefined
+                    ? pile !== 'lorReservedPages' || i !== actor.currentPageIndex : page.id !== pageId)) return page;
+                found = true;
+            } else if (scope !== 'all_in_hand' && !(pageName ? page.name === pageName : page.id === pageId)) return page;
+            return { ...page, [key]: (page[key] ?? 0) + delta, [floor]: Math.max(0, minCost) };
+        });
+    }
+    return result;
+}
+
+export function finishLorPiles(actor) {
+    if (actor.activeStanceId) actor.deckStates[actor.activeStanceId] = snapshot(actor);
+    for (const state of actor.deckStates ? Object.values(actor.deckStates) : [actor]) {
+        for (const key of piles) for (const page of state[key]) {
+            delete page.sceneCostDelta;
+            delete page.sceneMinCost;
+        }
+    }
+    syncLorPiles(actor);
+}
+
+export function switchLorStance(actor, targetStanceId, rng) {
+    const stance = actor.stanceDecks?.find(s => s.id === targetStanceId);
+    if (actor.roundLocked || actor.sceneLocked || actor.lorReservedPages || !stance || targetStanceId === actor.activeStanceId
+        || !actor.deckStates?.[targetStanceId]) throw new Error('Cannot switch LoR stance.');
+    const next = structuredClone(actor);
+    setLorLight(next, lorLight(actor) - (stance.switchCost ?? 0));
+    next.deckStates[next.activeStanceId] = snapshot(next);
+    next.activeStanceId = targetStanceId;
+    Object.assign(next, next.deckStates[targetStanceId]);
+    syncLorPiles(next);
+    return next;
+}
+
+export function startLorDeck(actor, config, rng) {
+    const { stanceDecks = [], startingHandPageIds = [], passives = actor.passives ?? [] } = config;
     const limits = lorDeckLimits(passives);
-    validateLorDeck(deckPageIds, limits);
-    if (!deckPageIds.length) throw new RangeError('A combat deck cannot be empty.');
     const catalog = new Map(actor.skills.map(page => [page.id, page]));
     if (catalog.size !== actor.skills.length) throw new Error('Duplicate LoR catalog ID.');
-    const pages = deckPageIds.map(id => {
-        const page = catalog.get(id);
-        if (!page) throw new Error(`Unknown LoR deck page: ${id}`);
+    const egoPool = config.egoPageIds || config.floorEgoPageIds ? buildEgoPool(config, catalog) : actor.egoPool ?? [];
+    const copy = id => {
+        const page = catalog.get(id.trim());
+        if (!page) throw new Error('Unknown LoR deck page: ' + id);
+        if (isEgoPage(page) || egoPool.some(e => e.pageId === page.id)) throw new Error('Cannot draw E.G.O. pages.');
         return structuredClone(page);
-    });
-    validateLorDeck(pages, limits);
+    };
     const tx = createSeededRandomTransaction(rng);
-    const result = { ...actor, lorDeckRules: limits, handPages: [], deck: shuffle(pages, tx.rng),
-        discardPile: [], cardsDrawn: 0, cardsDiscarded: 0 };
-    drawLorPages(result, limits.openingHand, tx.rng);
+    const open = (ids, initial) => {
+        if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new TypeError('deckPageIds must be an array of page IDs.');
+        if (!ids.length) throw new RangeError('A combat deck cannot be empty.');
+        const pages = validateLorDeck(ids.map(copy), limits);
+        const state = { lorDeckRules: limits, deck: shuffle(pages, tx.rng), discardPile: [],
+            handPages: initial ? startingHandPageIds.slice(0, limits.handLimit).map(copy) : [] };
+        drawLorPages(state, limits.openingHand, tx.rng);
+        return state;
+    };
+    const result = { ...actor, passives, egoPool, cardsDiscarded: 0 };
+    if (actor.resource && typeof actor.resource === 'object' && actor.resource.value == null && /^\d+$/.test(actor.resource.raw)) {
+        result.resource = { type: '光芒', value: Number(actor.resource.raw), raw: '光芒:' + actor.resource.raw };
+    }
+    if (stanceDecks.length) {
+        const states = stanceDecks.map((s, i) => open(s.deckPageIds, i === 0));
+        result.stanceDecks = stanceDecks;
+        result.activeStanceId = stanceDecks[0].id;
+        result.deckStates = Object.fromEntries(stanceDecks.map((s, i) => [s.id, snapshot(states[i])]));
+        Object.assign(result, states[0]);
+    } else Object.assign(result, open(config.deckPageIds, true));
     tx.commit();
     return result;
 }

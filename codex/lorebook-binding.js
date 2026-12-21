@@ -3,7 +3,7 @@ import { evaluateAssetPowerBudget } from './power-budget.js';
 import { COLLECTION_UID_RANGE, THECITY_UID_RANGE } from './worldinfo-adapter.js';
 import { DEFAULT_PLAYER_CODEX_BOOK, createPlayerLibraryStore } from './library-store.js';
 import { assertCombatNumericTree } from '../engine/numeric-safety.js';
-import { lorDeckLimits, syncLorPiles } from '../engine/lor-deck.js';
+import { lorPageIds, buildEgoPool, isEgoPage, lorDeckLimits, syncLorPiles } from '../engine/lor-deck.js';
 
 export const TC_COMBAT_BOOK_SUFFIX = '-TC-Combat';
 const text = value => typeof value === 'string' ? value.trim() : '';
@@ -24,7 +24,7 @@ function selectedSkills(system, keyPage, identity, lorSkills, lcSkills) {
     }
     const slots = identity?.skillSlots ?? identity;
     return [
-        ...(system === 'lc' ? [] : resolve(lorSkills, [...(keyPage?.deckPageIds ?? []), ...(keyPage?.exclusivePageIds ?? [])])),
+        ...(system === 'lc' ? [] : resolve(lorSkills, lorPageIds(keyPage))),
         ...(system === 'lor' ? [] : resolve(lcSkills, [slots?.skill1Id, slots?.skill2Id, slots?.skill3Id, slots?.defenseSkillId])),
     ];
 }
@@ -221,8 +221,8 @@ export function buildCombatantFromLoadout({ id, name, faction = 'ally', system =
     const offset = lor ? 0 : equipment?.defenseLevelOffset ?? 0;
     const actor = {
         id: text(id) || label, name: label, faction, mode: lor ? 'LoR' : 'LC', system,
-        hp: maxHp, maxHp, attackLevel: equipment?.attackLevel ?? level,
-        defenseLevel: equipment?.defenseLevel ?? Math.max(1, level + offset),
+        hp: maxHp, maxHp, level, attackLevel: lor ? 1 : equipment?.attackLevel ?? level,
+        defenseLevel: lor ? 1 : equipment?.defenseLevel ?? Math.max(1, level + offset),
         attackPower: 0, defensePower: 0, statuses: [], sanity: 0, skills,
         hpResistances: equipment?.hpResistances ?? { slash: 1, pierce: 1, blunt: 1 },
     };
@@ -231,16 +231,23 @@ export function buildCombatantFromLoadout({ id, name, faction = 'ally', system =
         const speedDice = equipment?.speedDice ?? [{ min: 2, max: 6 }];
         const passives = equipment?.passives ?? [];
         const byId = new Map(skills.map(skill => [skill.id, skill]));
-        const deck = (equipment?.deckPageIds ?? []).map(pageId => byId.get(pageId)).filter(Boolean);
+        const { stanceDecks = [], startingHandPageIds = [], egoPageIds = [], floorEgoPageIds = [] } = equipment ?? {};
+        const deckPageIds = stanceDecks[0]?.deckPageIds ?? equipment?.deckPageIds ?? [];
+        const egoPool = buildEgoPool(equipment, byId);
+        const deck = deckPageIds.map(pageId => byId.get(pageId)).filter(Boolean);
         const limits = lorDeckLimits(passives);
         // A single-action preview has no RNG. Keep configured order and duplicate copies.
         // Encounter startup separately shuffles the original deck with the battle seed.
-        const pool = deck.length ? deck : skills.slice(0, limits.deckSize);
-        const handPages = pool.slice(0, Math.min(limits.openingHand, limits.handLimit));
+        const pool = deck.length ? deck : skills.filter(p => !isEgoPage(p) && !egoPool.some(e => e.pageId === p.id) && !startingHandPageIds.includes(p.id)).slice(0, limits.deckSize);
+        const fixed = startingHandPageIds.map(id => byId.get(id)).filter(Boolean);
+        const drawn = pool.slice(0, Math.min(limits.openingHand, limits.handLimit - fixed.length));
+        const handPages = [...fixed, ...drawn];
+        actor.egoPool = egoPool;
+        actor.lorDeckConfig = { deckPageIds, stanceDecks, startingHandPageIds, egoPageIds, floorEgoPageIds };
         Object.assign(actor, {
             stagger: maxStagger, maxStagger, resource: equipment?.maxLight ?? 3, maxResource: equipment?.maxLight ?? 4,
-            speedDice, speed: speedDice[0].min, passives, handPages, deck: pool.slice(handPages.length),
-            discardPile: [], lorDeckRules: limits, cardsDrawn: handPages.length, cardsDiscarded: 0,
+            speedDice, speed: speedDice[0].min, passives, handPages, deck: pool.slice(drawn.length),
+            discardPile: [], lorDeckRules: limits, cardsDrawn: drawn.length, cardsDiscarded: 0,
             staggerResistances: equipment?.staggerResistances ?? { slash: 1, pierce: 1, blunt: 1 },
         });
         syncLorPiles(actor);

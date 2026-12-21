@@ -16,6 +16,16 @@ export function applyStaggerDamage(actorState, amount) {
         state.stagger = 0;
         state.staggered = true;
         state.skipRemainingActions = true;
+        for (const passive of state.passives ?? []) {
+            const key = passive.removeStatusOnStagger;
+            if (!key) continue;
+            if (Array.isArray(state.statuses)) state.statuses = state.statuses.filter(name => name !== key);
+            for (const field of ['statuses', 'statusEffects']) {
+                if (Array.isArray(state[field]) || !Object.hasOwn(state[field] ?? {}, key)) continue;
+                state[field] = { ...state[field] };
+                delete state[field][key];
+            }
+        }
         if (triggeredStaggerNow) state.staggeredThisScene = true;
     }
     return { state, staggerLoss: Math.max(0, before - state.stagger), triggeredStaggerNow };

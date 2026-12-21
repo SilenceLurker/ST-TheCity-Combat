@@ -14,13 +14,16 @@ import {
 import {
     eventSource,
     event_types,
-    saveSettingsDebounced,
+    saveSettingsDebounced, isGenerating,
     setExtensionPrompt,
 } from '/script.js';
 import { configureCombatRuntimeService, getCombatRuntimeService } from './runtime/instance.js';
 import { createRuleProfileStore } from './runtime/rule-profile-store.js';
 import { initStLorebookHost } from './runtime/st-lorebook-host.js';
-import { injectLatestCombatReport } from './runtime/prompt-injector.js';
+import { handoffToChat } from './runtime/narrative-handoff.js';
+import { hasPendingFileAttachment } from '/scripts/chats.js';
+import { t } from './i18n/index.js';
+import { COMBAT_REPORT_PROMPT_ID, injectLatestCombatReport } from './runtime/prompt-injector.js';
 import { createExternalCombatBridge } from './runtime/external-bridge.js';
 import { STORAGE_MODES } from './storage/storage-adapter.js';
 import { bindCombatPanel, refreshCombatPanel } from './ui/combat-bindings.js';
@@ -31,6 +34,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
     storageMode: STORAGE_MODES.AUTO,
     injectReportToPrompt: true,
+    autoAdvanceCombat: false,
     promptDepth: 1,
     activeRuleProfile: null,
 });
@@ -39,10 +43,10 @@ function ensureExtensionSettings() {
     if (!extension_settings[EXTENSION_NAME] || typeof extension_settings[EXTENSION_NAME] !== 'object') {
         extension_settings[EXTENSION_NAME] = { ...DEFAULT_SETTINGS };
     } else {
-        extension_settings[EXTENSION_NAME] = {
-            ...DEFAULT_SETTINGS,
-            ...extension_settings[EXTENSION_NAME],
-        };
+        const settings = extension_settings[EXTENSION_NAME];
+        for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
+            if (settings[key] === undefined) settings[key] = value;
+        }
     }
     return extension_settings[EXTENSION_NAME];
 }
@@ -153,7 +157,11 @@ async function mountCombatDrawerAndPanel(service) {
                     || panelHost.querySelector('.am2-combat-shell');
                 if (panel) {
                     panel.style.display = '';
-                    bindCombatPanel(panel);
+                    bindCombatPanel(panel, {
+                        auto: ensureExtensionSettings().autoAdvanceCombat,
+                        setAuto(value) { ensureExtensionSettings().autoAdvanceCombat = value; saveSettingsDebounced(); },
+                        advance: () => advanceNarrative(service, panelHost),
+                    });
                     panel.querySelector('#amily2_back_to_main_from_combat')?.addEventListener('click', () => {
                         panelHost.style.display = 'none';
                     });
@@ -194,6 +202,34 @@ function ensureCombatStylesheet() {
     document.head.appendChild(link);
 }
 
+let explicitNarration;
+let injectedReceipt;
+let handingOff = false;
+async function advanceNarrative(service, panelHost) {
+    const ctx = getContext();
+    const receipt = {};
+    const text = await service.getCombatReportForPrompt({ receipt });
+    if (!text) throw new Error(t('lor.empty'));
+    const check = () => {
+        if (isGenerating() || hasPendingFileAttachment() || document.querySelector('#send_textarea')?.value
+            || getContext().chatId !== ctx.chatId || getContext().chat !== ctx.chat) throw new Error(t('lor.busy'));
+    };
+    if (handingOff) throw new Error(t('lor.busy'));
+    check();
+    handingOff = true;
+    explicitNarration = receipt;
+    try {
+        const last = ctx.chat.at(-1);
+        await handoffToChat({ message: receipt.message, receipt, check, retry: last?.is_user && last.mes === receipt.message });
+        panelHost.style.display = 'none';
+    } catch (error) {
+        explicitNarration = undefined;
+        throw error;
+    } finally {
+        handingOff = false;
+    }
+}
+
 async function initExtension() {
     ensureCombatStylesheet();
     const settings = ensureExtensionSettings();
@@ -214,14 +250,33 @@ async function initExtension() {
     setTimeout(() => service.registerOnAmily2Bus(), 1500);
 
     // Register SillyTavern generate_interceptor hook.
-    globalThis.theCityCombat_generateInterceptor = async () => {
+    const clearInjection = () => {
+        explicitNarration = undefined;
+        injectedReceipt = undefined;
+        setExtensionPrompt(COMBAT_REPORT_PROMPT_ID, '', 1, 1, false, 0);
+    };
+    eventSource.on(event_types.GENERATION_STOPPED, clearInjection);
+    eventSource.on(event_types.GENERATION_ENDED, clearInjection);
+    eventSource.on(event_types.CHAT_CHANGED, clearInjection);
+    eventSource.on(event_types.MESSAGE_RECEIVED, async (id, type) => {
+        const message = getContext().chat[id];
+        if (!injectedReceipt || message?.is_user || message?.is_system || !message?.mes?.trim()
+            || type === 'first_message' || type === 'quiet') return;
+        const receipt = injectedReceipt;
+        clearInjection();
+        await service.markReportsNarrated(receipt);
+    });
+    globalThis.theCityCombat_generateInterceptor = async (_chat, _size, _abort, type) => {
+        if (type === 'quiet' || type === 'impersonate') { clearInjection(); return; }
         const currentSettings = ensureExtensionSettings();
-        await injectLatestCombatReport({
+        const result = await injectLatestCombatReport({
             runtimeService: getCombatRuntimeService(),
             setExtensionPrompt,
-            enabled: currentSettings.enabled !== false && currentSettings.injectReportToPrompt !== false,
+            enabled: currentSettings.enabled !== false && (explicitNarration || currentSettings.injectReportToPrompt !== false),
             depth: Number(currentSettings.promptDepth) || 1,
         });
+        injectedReceipt = result.receipt;
+        explicitNarration = undefined;
     };
 
     initStLorebookHost();

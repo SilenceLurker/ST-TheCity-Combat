@@ -63,6 +63,7 @@ export function createDualStorageAdapter({
             return resolveActiveAdapter();
         },
 
+        getWorkspaceNamespace() { return resolveActiveAdapter().getWorkspaceNamespace?.() || 'combat'; },
         getCapabilities() {
             const active = resolveActiveAdapter();
             const caps = active.getCapabilities();

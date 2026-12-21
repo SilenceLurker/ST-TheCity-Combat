@@ -31,6 +31,7 @@ import {
     DEFAULT_SQUAD_CAPS,
     MAX_SQUAD_CAP,
 } from '../codex/block-schema.js';
+import { editEgo, editStances, editSpeedPassives } from './lor-controls.js';
 import { getLocale, hasKey, setLocale, t } from '../i18n/index.js';
 import { BUILTIN_CODEX_PRESETS } from '../codex/presets.js';
 import { initDesignerTutorial } from './designer-tutorial.js';
@@ -886,7 +887,7 @@ function renderLorWorkspace(root) {
     kwRow.style.display = 'flex';
     kwRow.style.flexWrap = 'wrap';
     kwRow.style.gap = '10px';
-const LOR_VISIBLE_KEYWORDS = Object.freeze(['equip', 'exhaust', 'singleton', 'fleeting']);
+const LOR_VISIBLE_KEYWORDS = Object.freeze(['equip', 'exhaust', 'singleton', 'fleeting', 'ego']);
 const currentKeywords = new Set(Array.isArray(currentAsset.keywords) ? currentAsset.keywords : []);
 for (const kw of LOR_VISIBLE_KEYWORDS) {
         const lbl = document.createElement('label');
@@ -897,11 +898,16 @@ for (const kw of LOR_VISIBLE_KEYWORDS) {
         lbl.style.color = 'var(--text-main)';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.checked = currentKeywords.has(kw);
+        cb.checked = currentKeywords.has(kw) || (kw === 'ego' && !!currentAsset.egoConfig);
         cb.addEventListener('change', () => {
             if (cb.checked) currentKeywords.add(kw);
             else currentKeywords.delete(kw);
             currentAsset.keywords = [...currentKeywords];
+            if (kw === 'ego') {
+                if (!cb.checked) delete currentAsset.egoConfig;
+                renderAll();
+                return;
+            }
             if (kw === 'equip') {
                 if (cb.checked) currentAsset.dice = [];
                 renderAll();
@@ -910,15 +916,17 @@ for (const kw of LOR_VISIBLE_KEYWORDS) {
             syncJsonOutput();
         });
         lbl.appendChild(cb);
-        lbl.appendChild(document.createTextNode(LOR_KEYWORD_LABELS[kw] || kw));
+        lbl.appendChild(document.createTextNode(LOR_KEYWORD_LABELS[kw] || t('keywords.' + kw)));
         kwRow.appendChild(lbl);
     }
     kwWrap.appendChild(kwRow);
     pageSec.appendChild(kwWrap);
+    if (currentKeywords.has('ego') || currentAsset.egoConfig) editEgo(pageSec, currentAsset, syncJsonOutput);
 
     for (const [hookKey, hookLabel, hint] of [
         ['onUse', '使用时 (onUse)', '拖入书页使用时积木（如：抽牌、回光芒、消耗充能）'],
         ['onCombatStart', '战斗开始时 (onCombatStart)', '拖入战斗开始时积木（如：全体友方增益、生成反击骰）'],
+        ['onPageEnd', t('hooks.onPageEnd'), 'event.pageDamageDealt / event.pageStaggerDealt'],
         ['onOneSided', '单方面攻击时 (onOneSided)', '拖入单方面攻击时积木（无对应拼点骰时触发）'],
         ['onDiscard', '被丢弃时 (onDiscard)', '拖入被弃牌时触发的积木（如：臼齿回光芒/抽牌）'],
     ]) {
@@ -1367,7 +1375,7 @@ function renderKeyPageLorWorkspace(root) {
     speedSec.className = 'workspace-section';
     const speedHead = document.createElement('div');
     speedHead.className = 'workspace-section-header';
-    speedHead.innerHTML = `<span>速度骰子 (1~6 颗)</span>`;
+    speedHead.innerHTML = `<span>基础速度骰子 (1~6 颗)</span>`;
     const addSpeedBtn = document.createElement('button');
     addSpeedBtn.type = 'button';
     addSpeedBtn.className = 'btn btn-primary btn-xs';
@@ -1381,6 +1389,7 @@ function renderKeyPageLorWorkspace(root) {
     });
     speedHead.appendChild(addSpeedBtn);
     speedSec.appendChild(speedHead);
+    editSpeedPassives(speedSec, currentAsset, renderAll);
     (currentAsset.speedDice || []).forEach((sd, idx) => {
         const row = document.createElement('div');
         row.className = 'subcard';
@@ -1471,6 +1480,7 @@ function renderKeyPageLorWorkspace(root) {
     });
     deckSec.appendChild(chips);
     root.appendChild(deckSec);
+    editStances(root, currentAsset, availableLorSkillsCatalog(), renderAll);
 }
 
 function renderIdentityLcWorkspace(root) {
@@ -1616,6 +1626,7 @@ function refreshSandboxHookOptions() {
         options.push(
             { value: 'skill:onUse', label: '书页使用时 (onUse)' },
             { value: 'skill:onCombatStart', label: '战斗开始时 (onCombatStart)' },
+            { value: 'skill:onPageEnd', label: t('hooks.onPageEnd') },
             { value: 'skill:onOneSided', label: '单方面攻击时 (onOneSided)' },
             { value: 'skill:onDiscard', label: '被丢弃时 (onDiscard)' },
         );

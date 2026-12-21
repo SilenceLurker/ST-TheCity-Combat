@@ -78,6 +78,7 @@ export function createStandaloneStorageAdapter({
             return true;
         },
 
+        getWorkspaceNamespace() { return 'combat'; },
         getCapabilities() {
             return Object.freeze({
                 mode: 'standalone',

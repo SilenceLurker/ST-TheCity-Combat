@@ -1,5 +1,11 @@
+import { slotOptions, previewActor, renderLorControls } from './lor-controls.js';
+import { isMassPage } from '../engine/lor-mass.js';
+import { isUsableSpeedDie } from '../engine/lor-speed.js';
+import { getEffectivePageCost } from '../engine/lor-deck.js';
+import { t } from '../i18n/index.js';
 import { combatServiceAdapter } from './combat-service-adapter.js';
-import { deriveSimpleCombatChains } from './combat-chain-derivation.js';
+import { SeededRandom } from '../engine/random.js';
+import { autoAssignNonPlayerSlots, deriveSimpleCombatChains } from './combat-chain-derivation.js';
 import { getLorebookBridge } from './lorebook-bridge-client.js';
 import { buildCombatantFromLoadout } from '../codex/lorebook-binding.js';
 import { BUILTIN_CODEX_PRESETS } from '../codex/presets.js';
@@ -32,6 +38,7 @@ let slotSequence = 0;
 let chatContextEpoch = 0;
 let chatChangedBound = false;
 
+const stanceChanges = new Map();
 const uiState = {
     allowed: false,
     busy: false,
@@ -596,8 +603,12 @@ function syncControls() {
         amily2_combat_character_table: allowed && !active && Boolean(uiState.source.catalog),
         amily2_combat_skill_table: allowed && !active && Boolean(uiState.source.catalog),
         amily2_combat_restore: allowed,
+        amily2_combat_push: allowed,
+        amily2_combat_end_push: active,
+        amily2_combat_retreat: active,
+        amily2_combat_auto_push: allowed,
         amily2_combat_end: active,
-        amily2_combat_add_slot: active,
+        amily2_combat_add_slot: active && combatants().some(a => !hasSpeedSlots(a)),
         amily2_combat_chains: active,
         amily2_combat_resolve: active && uiState.slots.length > 0,
     };
@@ -613,6 +624,8 @@ function syncControls() {
         const rowValid = row?.dataset.valid !== 'false';
         control.disabled = !allowed || active || (row && !rowValid);
     });
+    const loadouts = byId('amily2_combat_lor');
+    if (loadouts) loadouts.inert = !active;
     const start = byId('amily2_combat_start');
     if (start) {
         start.title = active
@@ -621,7 +634,7 @@ function syncControls() {
     }
     panelElement()?.querySelectorAll('.am2-combat-slot input, .am2-combat-slot select, .am2-combat-slot button')
         .forEach(control => {
-            control.disabled = !active;
+            control.disabled = !active || control.dataset.fixed === 'true';
         });
 }
 
@@ -711,6 +724,8 @@ function renderEncounter() {
             item.append(strong, document.createTextNode(String(value)));
             stats.append(item);
         }
+        const warning = member.metadata?.theCityExternal?.loadoutWarning;
+        if (warning) stats.append(createElement('strong', '', warning));
         card.append(title, stats);
         list.append(card);
     }
@@ -739,8 +754,19 @@ function nextSlotId() {
     return `slot-${slotSequence}`;
 }
 
+function hasSpeedSlots(actor) {
+    return actor?.mode === 'LoR' && actor.speedDice?.length > 0;
+}
+
+function dieLabel(slot) {
+    const die = combatantById(slot.actorId)?.speedDice?.[slot.speedDieIndex];
+    if (!die) return '';
+    const state = isUsableSpeedDie(die) ? '' : ' · ' + t('lor.' + die.state) + '（' + die.reasons.join('、') + '）';
+    return ' #' + (slot.speedDieIndex + 1) + state;
+}
+
 function leastUsedCombatantId() {
-    const members = combatants();
+    const members = combatants().filter(a => !hasSpeedSlots(a));
     if (members.length === 0) return '';
     const counts = new Map(members.map(member => [String(member.id), 0]));
     for (const slot of uiState.slots) {
@@ -749,16 +775,9 @@ function leastUsedCombatantId() {
     return String([...counts.entries()].sort((left, right) => left[1] - right[1])[0][0]);
 }
 
-function selectableSkillsForActor(actor) {
-    if (Array.isArray(actor?.handPages)) {
-        return actor.handPages;
-    }
-    return Array.isArray(actor?.skills) ? actor.skills : [];
-}
-
-function formatSkillOptionLabel(skill) {
+function formatSkillOptionLabel(skill, actor) {
     if (skill?.kind === 'skill_lor') {
-        return `${skill.name} · ${skill.cost ?? 0}费 (${skill.dice?.length ?? 0}骰)`;
+        return `${skill.name} · ${getEffectivePageCost(skill, actor)}费 (${skill.dice?.length ?? 0}骰)`;
     }
     if (skill?.kind === 'skill_lc') {
         return `${skill.name} · 基础${skill.basePower ?? 0}/币${skill.coinPower ?? 0} (${skill.coins?.length ?? 0}币)`;
@@ -768,7 +787,7 @@ function formatSkillOptionLabel(skill) {
 
 function createSlotModel(actorId = leastUsedCombatantId()) {
     const actor = combatantById(actorId);
-    const firstSkill = selectableSkillsForActor(actor)[0] || null;
+    const firstSkill = actor?.handPages ? null : slotOptions(actor)[0];
     return {
         slotId: nextSlotId(),
         actorId: String(actor?.id || ''),
@@ -781,21 +800,29 @@ function createSlotModel(actorId = leastUsedCombatantId()) {
 function initializeSlots() {
     const chains = byId('amily2_combat_chains');
     if (chains) chains.value = '[]';
-    uiState.slots = combatants().map(member => createSlotModel(String(member.id)));
+    stanceChanges.clear();
+    const living = combatants().filter(a => a.hp > 0);
+    uiState.slots = living.flatMap(actor => {
+        const dice = hasSpeedSlots(actor) ? actor.speedDice : [null];
+        return dice.map((die, i) => ({ ...createSlotModel(actor.id), ...(die ? {
+            speedDieIndex: i, speed: die.value ?? die.min, infinite: Boolean(die.infinite) } : {}) }));
+    });
+    const offsets = new Map();
     for (const slot of uiState.slots) {
-        const actor = combatantById(slot.actorId);
-        const target = uiState.slots.find(candidate => {
-            const candidateActor = combatantById(candidate.actorId);
-            return candidate.slotId !== slot.slotId
-                && candidateActor
-                && candidateActor.faction !== actor?.faction;
-        }) || uiState.slots.find(candidate => candidate.slotId !== slot.slotId);
-        slot.targetSlotId = target?.slotId || '';
+        if (!isUsableSpeedDie(combatantById(slot.actorId)?.speedDice?.[slot.speedDieIndex])) continue;
+        const faction = combatantById(slot.actorId).faction;
+        const enemies = uiState.slots.filter(other => combatantById(other.actorId).faction !== faction);
+        const index = offsets.get(faction) ?? 0;
+        slot.targetSlotId = enemies[index % enemies.length]?.slotId ?? '';
+        offsets.set(faction, index + 1);
     }
+    const cursor = uiState.encounter?.rngCursor;
+    uiState.slots = autoAssignNonPlayerSlots(uiState.slots, living, cursor && SeededRandom.restore(cursor));
     renderSlots();
 }
 
 function renderSlots() {
+    renderLorControls(byId('amily2_combat_lor'), isActiveEncounter() ? combatants() : [], uiState.slots, stanceChanges, renderSlots);
     const list = byId('amily2_combat_slots');
     if (!list) return;
     list.replaceChildren();
@@ -813,7 +840,7 @@ function renderSlots() {
         const row = createElement('article', 'am2-combat-slot');
         row.dataset.slotId = slot.slotId;
         const heading = createElement('div', 'am2-combat-slot-heading');
-        heading.append(createElement('span', 'am2-combat-slot-id', slot.slotId));
+        heading.append(createElement('span', 'am2-combat-slot-id', slot.slotId + dieLabel(slot)));
         const remove = createElement('button', 'menu_button danger_button small_button');
         remove.type = 'button';
         remove.dataset.action = 'remove-slot';
@@ -825,24 +852,22 @@ function renderSlots() {
         const grid = createElement('div', 'am2-combat-slot-grid');
         const actorSelect = createSelectField('行动者', 'actor');
         for (const member of combatants()) {
+            if (hasSpeedSlots(member) && member.id !== slot.actorId) continue;
             actorSelect.select.append(option(member.id, `${member.name} · ${member.faction}`));
         }
         actorSelect.select.value = slot.actorId;
 
         const skillSelect = createSelectField('技能', 'skill');
-        const actor = combatantById(slot.actorId);
-        const skills = selectableSkillsForActor(actor);
-        if (skills.length === 0) {
-            skillSelect.select.append(option('', Array.isArray(actor?.handPages) ? '当前手牌为空' : '没有可用技能'));
-        } else {
-            for (const skill of skills) {
-                skillSelect.select.append(option(skill.id, formatSkillOptionLabel(skill)));
-            }
+        const actor = previewActor(combatantById(slot.actorId), stanceChanges);
+        const skills = slotOptions(actor);
+        skillSelect.select.append(option('', t('lor.skip')));
+        for (const [i, skill] of skills.entries()) {
+            const item = option(String(i), formatSkillOptionLabel(skill, actor));
+            item.selected = skill.id === slot.skillId && skill.handIndex === slot.handIndex;
+            item.disabled = skill.handIndex !== undefined && uiState.slots.some(s =>
+                s !== slot && s.actorId === actor.id && s.handIndex === skill.handIndex);
+            skillSelect.select.append(item);
         }
-        if (!skills.some(skill => String(skill.id) === slot.skillId)) {
-            slot.skillId = String(skills[0]?.id || '');
-        }
-        skillSelect.select.value = slot.skillId;
 
         const targetSelect = createSelectField('目标行动槽', 'target');
         targetSelect.select.append(option('', '不指定'));
@@ -851,7 +876,7 @@ function renderSlots() {
             const candidateActor = combatantById(candidate.actorId);
             targetSelect.select.append(option(
                 candidate.slotId,
-                `${candidate.slotId} · ${candidateActor?.name || candidate.actorId || '未选角色'}`,
+                `${candidate.slotId} · ${candidateActor?.name || candidate.actorId || '未选角色'}` + dieLabel(candidate),
             ));
         }
         if (!uiState.slots.some(candidate => candidate.slotId === slot.targetSlotId)) {
@@ -867,8 +892,16 @@ function renderSlots() {
         speed.min = '0';
         speed.max = '9007199254740991';
         speed.step = '1';
-        speed.value = String(slot.speed);
+        if (slot.infinite) { speed.type = 'text'; speed.readOnly = true; }
+        speed.value = slot.infinite ? '∞' : String(slot.speed);
         speed.dataset.field = 'speed';
+        if (slot.speedDieIndex !== undefined) {
+            remove.dataset.fixed = actorSelect.select.dataset.fixed = 'true';
+            speed.readOnly = true;
+            if (!isUsableSpeedDie(actor.speedDice[slot.speedDieIndex])) {
+                skillSelect.select.dataset.fixed = targetSelect.select.dataset.fixed = 'true';
+            }
+        }
         speedField.append(speed);
 
         grid.append(actorSelect.label, skillSelect.label, targetSelect.label, speedField);
@@ -897,13 +930,20 @@ function updateSlotFromControl(control) {
         case 'actor': {
             slot.actorId = String(control.value || '');
             const actor = combatantById(slot.actorId);
-            slot.skillId = String(actor?.skills?.[0]?.id || '');
+            slot.skillId = '';
+            delete slot.speedDieIndex;
+            delete slot.handIndex;
+            delete slot.infinite;
             slot.speed = Math.max(0, Math.trunc(numberOr(actor?.speed, 0)));
             renderSlots();
             break;
         }
         case 'skill':
-            slot.skillId = String(control.value || '');
+            const skill = control.value === '' ? null :
+                slotOptions(previewActor(combatantById(slot.actorId), stanceChanges))[Number(control.value)];
+            slot.skillId = skill?.id ?? '';
+            slot.handIndex = skill?.handIndex;
+            renderSlots();
             break;
         case 'target':
             slot.targetSlotId = String(control.value || '');
@@ -938,7 +978,8 @@ function collectRoundInput() {
     const slots = uiState.slots.map((slot, index) => {
         const actor = combatantById(slot.actorId);
         if (!actor) throw new Error(`${slot.slotId} 没有有效行动者。`);
-        if (!selectableSkillsForActor(actor).some(skill => String(skill.id) === slot.skillId)) {
+        if (slot.skillId && !slotOptions(previewActor(actor, stanceChanges)).some(skill =>
+            String(skill.id) === slot.skillId && skill.handIndex === slot.handIndex)) {
             throw new Error(`${slot.slotId} 没有选择有效技能。`);
         }
         const speed = Number(slot.speed);
@@ -951,8 +992,10 @@ function collectRoundInput() {
             campId: String(actor.faction || actor.id),
             speed,
             tieBreak: index,
+            mass: isMassPage(actor.skills.find(p => p.id === slot.skillId)),
+            skip: !slot.skillId, handIndex: slot.handIndex, speedDieIndex: slot.speedDieIndex, infinite: slot.infinite,
             skillId: slot.skillId,
-            targetSlotId: slot.targetSlotId || null,
+            targetSlotId: slot.skillId ? slot.targetSlotId || null : null,
         };
     });
 
@@ -961,6 +1004,7 @@ function collectRoundInput() {
         encounterId: String(encounter.encounterId),
         revision: Number(encounter.revision),
         slots,
+        stanceChanges: Object.fromEntries(stanceChanges),
         chains: chains.length > 0 ? chains : deriveSimpleCombatChains(slots),
     };
 }
@@ -1032,7 +1076,8 @@ async function runOperation(label, work, onSuccess) {
     try {
         const result = await work();
         if (operationEpoch !== chatContextEpoch) return;
-        onSuccess(result);
+        await onSuccess(result);
+        if (operationEpoch !== chatContextEpoch) return;
         setStatus(`${label}成功。`, 'success');
         setOperationStatus(`${label}完成`);
     } catch (error) {
@@ -1170,13 +1215,19 @@ function restoreEncounter() {
     );
 }
 
-function endEncounter() {
+let narration = {};
+async function narrateAfter(write, push, epoch = chatContextEpoch) {
+    try {
+        await write;
+        if (push && epoch === chatContextEpoch) await narration.advance();
+    } catch (error) {
+        if (epoch === chatContextEpoch) setReport(byId('amily2_combat_report').textContent + '\n' + t('lor.failed') + ' ' + error.message);
+    }
+}
+
+function endEncounter(push = false, retreat = false) {
     if (!isActiveEncounter()) return;
-    if (uiState.encounter?.hasLatestReport
-        && !confirm(
-            '结束战斗会立即释放临时 GROUP、角色表和最新战报。'
-            + '如果还没有让 RP 主模型描写最后一轮，请先取消并生成一次回复。确认现在结束？',
-        )) {
+    if (!push && uiState.encounter?.hasLatestReport && !confirm(t('lor.endConfirm'))) {
         setOperationStatus('已取消结束');
         return;
     }
@@ -1190,7 +1241,7 @@ function endEncounter() {
     };
     void runOperation(
         '结束战斗',
-        () => combatServiceAdapter.endEncounter(options),
+        () => combatServiceAdapter.endEncounter({ ...options, fullReport: push, retreat }),
         result => {
             // The service has dropped the whole temporary GROUP. Do not retain
             // a second UI-only copy of actors or latest-report availability
@@ -1204,11 +1255,11 @@ function endEncounter() {
             uiState.slots = [];
             renderSlots();
             setReport(formatLifecycleReport('战斗已结束', result));
-            void globalThis.TheCityCombat?.notifyEncounterEnded?.(
+            return narrateAfter(globalThis.TheCityCombat?.notifyEncounterEnded?.(
                 result,
                 snapshotCombatants,
                 snapshotReport,
-            );
+            ), push);
         },
     );
 }
@@ -1227,7 +1278,7 @@ function resolveRound() {
         result => {
             mergeEncounterResult(result, { resetSlots: true });
             setReport(formatLifecycleReport('整回合结算完成', result));
-            void globalThis.TheCityCombat?.notifyRoundResolved?.(result);
+            return narrateAfter(globalThis.TheCityCombat?.notifyRoundResolved?.(result), byId('amily2_combat_auto_push')?.checked);
         },
     );
 }
@@ -1365,7 +1416,15 @@ function bindPanelEvents(panel) {
     panel.querySelector('#amily2_combat_restore')
         ?.addEventListener('click', restoreEncounter, { signal });
     panel.querySelector('#amily2_combat_end')
-        ?.addEventListener('click', endEncounter, { signal });
+        ?.addEventListener('click', () => endEncounter(), { signal });
+    for (const node of panel.querySelectorAll('[data-lor]')) node.textContent = t('lor.' + node.dataset.lor);
+    const auto = panel.querySelector('#amily2_combat_auto_push');
+    auto.checked = Boolean(narration.auto);
+    auto.addEventListener('change', () => narration.setAuto?.(auto.checked), { signal });
+    panel.querySelector('#amily2_combat_retreat').addEventListener('click', () => endEncounter(true, true), { signal });
+    panel.querySelector('#amily2_combat_end_push').addEventListener('click', () => endEncounter(true), { signal });
+    panel.querySelector('#amily2_combat_push').addEventListener('click', () =>
+        narration.advance().catch(error => setStatus(error.message, 'error')), { signal });
     panel.querySelector('#amily2_combat_add_slot')
         ?.addEventListener('click', () => {
             if (!isActiveEncounter() || uiState.slots.length >= MAX_ACTION_SLOTS) return;
@@ -1415,7 +1474,8 @@ function bindChatChangedListener() {
     chatChangedBound = true;
 }
 
-export function bindCombatPanel(root = document.getElementById('amily2_combat_panel')) {
+export function bindCombatPanel(root = document.getElementById('amily2_combat_panel'), options = {}) {
+    narration = options;
     const panel = panelElement(root);
     if (!panel) return;
     if (boundPanel && boundPanel !== panel) unbindCombatPanel(boundPanel);

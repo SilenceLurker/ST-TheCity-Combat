@@ -85,6 +85,7 @@ export function createActionSchedule(input) {
             if (!member) {
                 throw new Error(`Unknown action slot in chain ${chainId}: ${slotId}`);
             }
+            if (member.skip || anchor.skip) throw new Error('Skipped dice cannot clash.');
             if (slotId === anchorSlotId) {
                 throw new Error(`Anchor slot cannot attack itself in chain ${chainId}.`);
             }
@@ -141,7 +142,7 @@ export function createActionSchedule(input) {
             initiative: { ...chain.initiative },
         })),
         ...slots
-            .filter(slot => !memberIds.has(slot.slotId) && !anchorIds.has(slot.slotId))
+            .filter(slot => !slot.skip && !memberIds.has(slot.slotId) && !anchorIds.has(slot.slotId))
             .map(slot => ({
                 kind: 'standalone',
                 id: slot.slotId,
@@ -393,6 +394,7 @@ export function simulateActionSchedule(schedule, options = {}) {
 }
 
 export function compareInitiative(left, right) {
+    if ((left.infinite === true) !== (right.infinite === true)) return left.infinite === true ? 1 : -1;
     const speedDifference = Number(left.speed) - Number(right.speed);
     if (speedDifference !== 0) return speedDifference;
     return Number(left.tieBreak ?? 0) - Number(right.tieBreak ?? 0);
@@ -419,6 +421,10 @@ function normalizeSlots(source) {
             slotId,
             actorId: requiredString(slot.actorId, `slots[${index}].actorId`),
             campId: requiredString(slot.campId, `slots[${index}].campId`),
+            ...(slot.skip === true ? { skip: true } : {}),
+            ...(slot.infinite === true ? { infinite: true } : {}),
+            ...(slot.handIndex === undefined ? {} : { handIndex: slot.handIndex }),
+            ...(slot.speedDieIndex === undefined ? {} : { speedDieIndex: slot.speedDieIndex }),
             speed: finiteNumber(slot.speed, `slots[${index}].speed`),
             tieBreak: finiteNumber(slot.tieBreak ?? 0, `slots[${index}].tieBreak`),
             skillId: optionalString(slot.skillId, `slots[${index}].skillId`),
@@ -435,7 +441,7 @@ function compareQueueItems(left, right) {
 }
 
 function initiativeOf(slot) {
-    return { speed: slot.speed, tieBreak: slot.tieBreak };
+    return { speed: slot.speed, tieBreak: slot.tieBreak, ...(slot.infinite ? { infinite: true } : {}) };
 }
 
 function normalizeCapability(source, label) {

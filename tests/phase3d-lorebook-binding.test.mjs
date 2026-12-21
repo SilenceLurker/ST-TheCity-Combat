@@ -109,7 +109,7 @@ test('LoR key page selects its deck and resolves a real clash without sharing lo
     const loadout = await coordinator.readCombatLoadout({ system: 'lor' });
     const attacker = buildCombatantFromLoadout({ id: 'a', loadout });
     const defender = buildCombatantFromLoadout({ id: 'b', name: '乙' });
-    assert.deepEqual([attacker.hp, attacker.resource, attacker.attackLevel, attacker.skills.length, attacker.handPages.length], [90, 4, 6, 1, 2]);
+    assert.deepEqual([attacker.hp, attacker.resource, attacker.attackLevel, attacker.skills.length, attacker.handPages.length], [90, 4, 1, 1, 2]);
     assert.deepEqual([defender.hp, defender.stagger, defender.resource, defender.maxResource], [60, 35, 3, 4]);
     const preview = buildCombatantFromLoadout({ loadout: { lorSkills: Array.from({ length: 6 },
         (_, i) => ({ ...page, id: 'p' + i, name: '书页' + i })) } });
@@ -117,6 +117,11 @@ test('LoR key page selects its deck and resolves a real clash without sharing lo
     const result = resolveLorAction({ round: 1, attacker, defender, attackerSkill: attacker.skills[0],
         defenderSkill: page, rng: new SeededRandom('lor-loadout') });
     assert.equal(result.clashes.length, 1);
+    assert.equal(result.clashes[0].attackTotal - result.clashes[0].attackRoll, 0);
+    for (const level of [40, 55]) {
+        const unit = buildCombatantFromLoadout({ loadout: { ...loadout, activeKeyPage: { ...core, level } } });
+        assert.deepEqual([unit.attackLevel, unit.defenseLevel], [1, 1]);
+    }
     assert.ok(result.reportText);
     attacker.handPages[0].dice[0].min = 999;
     assert.equal(loadout.skills[0].dice[0].min, 3);

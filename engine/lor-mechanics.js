@@ -1,8 +1,33 @@
 import { executeBlockList } from '../codex/block-executor.js';
+import { speedPresetFor } from './lor-speed.js';
+import { assertUniqueLorPassives } from './lor-passives.js';
 import { safeCombatAdd, assertCombatNumericTree } from './numeric-safety.js';
 export { applyStaggerDamage, getEffectiveResistanceMultiplier, onSceneEndStaggerRecovery } from './stagger.js';
 
 export const DEFAULT_EMOTION_THRESHOLDS = Object.freeze([3, 3, 5, 7, 9]);
+
+export function passiveBlocks(actor, event) {
+    return (actor.passives ?? []).flatMap(({ effect }) => {
+        const list = [...(effect?.setup?.[event] ?? [])];
+        if (event === 'onSceneStart') list.push(...(effect?.setup?.onRoundStart ?? []));
+        if (effect?.trigger?.event === event) list.push({ op: 'if', condition: effect.trigger.condition || '1', body: effect.execute });
+        return list;
+    });
+}
+
+export function computeEffectiveSpeedDice(actor) {
+    const base = actor.baseSpeedDice ?? actor.speedDice;
+    const dice = (base?.length ? base : [{ min: 2, max: 6 }]).slice(0, 6).map(d => ({ ...d }));
+    const level = actor.emotionState?.level ?? actor.emotionLevel ?? 0;
+    let bonus = level >= 4 && !actor.disableEmotionSpeedBonus ? 1 : 0;
+    assertUniqueLorPassives(actor.passives ?? []);
+    for (const passive of actor.passives ?? []) {
+        const b = (speedPresetFor(passive) ?? passive).speedDieBonuses;
+        if (b) bonus += (b.baseBonus ?? 0) + (level >= (b.emotionThreshold ?? 3) ? b.bonusAtEmotion ?? 0 : 0);
+    }
+    while (dice.length < 6 && bonus-- > 0) dice.push({ min: dice[0].min, max: dice[0].max });
+    return dice;
+}
 
 export function onSceneEndCounterCleanup(actorState) {
     return { ...actorState, persistCounterDiceThisScene: false, counterDice: [] };

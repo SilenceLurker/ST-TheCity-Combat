@@ -24,8 +24,11 @@ export async function injectLatestCombatReport({
     }
 
     let reportText = '';
+    const receipt = {};
     try {
-        reportText = await runtimeService.getLatestCombatReportMemoryBlock();
+        reportText = runtimeService.getCombatReportForPrompt
+            ? await runtimeService.getCombatReportForPrompt({ scope: 'unseen', receipt })
+            : await runtimeService.getLatestCombatReportMemoryBlock();
     } catch {
         reportText = '';
     }
@@ -35,5 +38,6 @@ export async function injectLatestCombatReport({
     return {
         injected: normalized.length > 0,
         text: normalized,
+        ...(receipt.encounterId ? { receipt } : {}),
     };
 }

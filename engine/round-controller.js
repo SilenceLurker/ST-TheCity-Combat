@@ -7,10 +7,13 @@ import {
 import { COMBAT_MODES } from './combatant.js';
 import { resolveLcAction, parseLcSkill } from './modes/lc.js';
 import { parseStructuredLcSkill } from './lc-block-runtime.js';
-import { parseLorDice, resolveLorAction } from './modes/lor.js';
-import { drawLorPages, syncLorPiles } from './lor-deck.js';
-import { onSceneEndCounterCleanup } from './lor-mechanics.js';
+import { isMassPage, resolveLorMass } from './lor-mass.js';
+import { beginLorScene, parseLorDice, resolveLorAction } from './modes/lor.js';
+import { drawLorPages, finishLorPiles, getEffectivePageCost, isEgoPageAvailable, lorLight,
+    markEgoPageUsed, setLorLight, switchLorStance, syncFloorEgo, tickEgoCooldowns } from './lor-deck.js';
+import { advanceEmotionLevelIfReady, onSceneEndStaggerRecovery, onSceneEndCounterCleanup } from './lor-mechanics.js';
 import { SeededRandom } from './random.js';
+import { bindSpeedSlots, expireSpeedStatuses, isUsableSpeedDie, refreshSpeedDice } from './lor-speed.js';
 import { verifyCombatRuleSnapshot } from './rules-profile.js';
 import {
     assertCombatNumericTree,
@@ -81,10 +84,8 @@ export class CombatRoundControllerError extends Error {
  * Resolve one complete combat round without mutating caller-owned encounter
  * state or its SeededRandom instance.
  *
- * Only attack-vs-attack clashes and explicit one-sided attacks are orchestrated
- * here. Guard has a stable fail-closed error until a mode adapter can produce
- * its unambiguous final guard power; counter, evade, executable statuses and
- * LoR typed resistance are likewise rejected instead of being downgraded.
+ * Structured LoR pages use the live deck lifecycle. Legacy formula skills
+ * retain the original preflight restrictions.
  */
 export function resolveCombatRound(input) {
     if (!isPlainObject(input)) {
@@ -124,30 +125,29 @@ export function resolveCombatRound(input) {
     const rngCursorBefore = snapshotRng(input.rng);
     const rng = SeededRandom.restore(rngCursorBefore);
     const combatants = normalizeCombatants(input.combatants);
+    for (const [id, stance] of Object.entries(input.stanceChanges ?? {})) {
+        const index = combatants.findIndex(a => a.id === id);
+        if (index < 0) throw new Error('Unknown stance owner.');
+        combatants[index] = switchLorStance(combatants[index], stance, rng);
+    }
+    syncFloorEgo(combatants);
     const schedule = createActionSchedule({
-        slots: input.slots,
+        slots: Array.isArray(input.slots) ? bindSpeedSlots(input.slots, combatants) : input.slots,
         chains: input.chains ?? [],
     });
     const prepared = preflightRound({ combatants, schedule, rulesProfile });
     const combatantById = new Map(combatants.map(combatant => [combatant.id, combatant]));
-    // A slotted page is unavailable for a second slot or an in-combat discard.
-    const reservations = new Map();
+    const reservations = reserveLorPages(combatants, schedule, prepared, combatantById);
     const played = new Set();
-    for (const slot of schedule.slots) {
-        const actor = combatantById.get(slot.actorId);
-        if (!actor.lorDeckRules) continue;
-        const index = actor.handPages.findIndex(page => page.id === slot.skillId);
-        if (index < 0) throw controllerError(COMBAT_ROUND_ERROR_CODES.UNKNOWN_SKILL,
-            `LoR page ${slot.skillId} is not available in ${actor.name}'s hand.`);
-        reservations.set(slot.slotId, actor.handPages.splice(index, 1)[0]);
-        (actor.lorReservedNames ??= []).push(reservations.get(slot.slotId).name || slot.skillId);
-        actor.handCount = actor.handPages.length;
-    }
-
     let schedulerState = createActionScheduleState(schedule, {
         capabilities: createInitialCapabilities(combatants, prepared.slotIdsByActor),
     });
     const actionResults = [];
+    const massSlots = new Set(schedule.slots.filter(s => isMassPage(prepared.skillBySlotId.get(s.slotId))).map(s => s.slotId));
+    schedule.queue.sort((a, b) => Number(massSlots.has(b.id)) - Number(massSlots.has(a.id)));
+    const living = actor => [...combatantById.values()].filter(a => a.faction === actor.faction && a.hp > 0);
+    const fullLight = new Set();
+    const destroyedPages = new Set();
 
     while (!schedulerState.complete) {
         const next = nextScheduledAction(schedule, schedulerState);
@@ -191,15 +191,19 @@ export function resolveCombatRound(input) {
         const defenderSkill = action.kind === 'clash'
             ? prepared.skillBySlotId.get(targetSlot.slotId)
             : null;
-        const resolution = resolveModeAction({
-            round,
-            attacker,
-            attackerSkill,
-            defender,
-            defenderSkill,
-            rng,
-            rulesProfile,
-        });
+        if (attacker.lorReservedPages) attacker.currentPageIndex = reservations.get(actorSlot.slotId)?.reservedIndex;
+        if (defenderSkill && defender.lorReservedPages) defender.currentPageIndex = reservations.get(targetSlot.slotId)?.reservedIndex;
+        const pending = s => !s.skip && !played.has(s.slotId) && !destroyedPages.has(s.slotId);
+        const context = { attacker: { livingAllies: living(attacker).length }, defender: { livingAllies: living(defender).length } };
+        const options = { round, attacker, attackerSkill, defender, defenderSkill, rng, rulesProfile, context };
+        const mass = isMassPage(attackerSkill) && !defenderSkill ? resolveLorMass({
+            ...options, targetSlot, actors: combatantById, prepared, pending,
+        }) : null;
+        const resolution = mass?.results[0] ?? resolveModeAction(options);
+        const extra = mass?.results.slice(1) ?? [];
+        const cancelSlotIds = mass?.canceled ?? [];
+        if (extra.length) resolution.attacker = extra.at(-1).attacker;
+        for (const result of extra) combatantById.set(result.defender.id, result.defender);
 
         assertCombatNumericTree(resolution, 'Combat mode resolution');
         assertResolutionIdentity(resolution, attacker.id, defender.id);
@@ -208,11 +212,31 @@ export function resolveCombatRound(input) {
         combatantById.set(attacker.id, resolution.attacker);
         combatantById.set(defender.id, resolution.defender);
 
+        if (resolution.mode === 'LoR') applyLorPageRules({ ...options, resolution, combatantById, living,
+            schedule, pending, fullLight, cancelSlotIds, extra });
+        if (resolution.mode === 'LoR') {
+            for (const actor of [resolution.attacker, resolution.defender, ...extra.map(r => r.defender)]) {
+                refreshSpeedDice(actor);
+                if (actor.staggered) continue; // Existing stagger rules cancel the whole actor.
+                for (const slot of schedule.slots) {
+                    if (slot.actorId === actor.id && pending(slot) && !isUsableSpeedDie(actor.speedDice?.[slot.speedDieIndex])
+                        && !cancelSlotIds.includes(slot.slotId)) cancelSlotIds.push(slot.slotId);
+                }
+            }
+        }
+        for (const id of cancelSlotIds) destroyedPages.add(id);
+        settleEgoCooldowns([[attacker, resolution.attacker, actorSlot],
+            [defender, resolution.defender, defenderSkill && targetSlot]], reservations, combatantById);
         const capabilityChanges = createDefeatCapabilityChanges(
-            [resolution.attacker, resolution.defender],
+            [resolution.attacker, resolution.defender, ...extra.map(r => r.defender)]
+                .filter(a => prepared.slotIdsByActor.get(a.id)?.length),
             prepared.slotIdsByActor,
         );
         const summary = createResolutionSummary(resolution);
+        if (extra.length) {
+            resolution.additionalTargets = extra.map(r => createResolutionSummary(r));
+            resolution.reportText += '\n' + extra.map(r => r.reportText).join('\n');
+        }
         const actionResult = {
             status: 'resolved',
             reason: null,
@@ -228,27 +252,12 @@ export function resolveCombatRound(input) {
             eventId: action.eventId,
             controllerStatus: actionResult.status,
             damage: cloneJson(resolution.damage),
-            capabilityChanges,
+            capabilityChanges, cancelSlotIds,
         });
     }
 
-    for (const [slotId, page] of reservations) {
-        const actor = combatantById.get(prepared.slotById.get(slotId).actorId);
-        if (!played.has(slotId)) {
-            if (actor.handPages.length < actor.lorDeckRules.insertLimit) actor.handPages.push(page);
-            else actor.deck.unshift(page);
-        } else if (page.keywords?.includes('equip')) actor.deck.push(page);
-        else if (!page.keywords?.includes('exhaust')) actor.discardPile.push(page);
-    }
-    const updatedCombatants = combatants.map(combatant => {
-        const actor = combatantById.get(combatant.id);
-        if (!actor.lorDeckRules) return actor;
-        delete actor.lorReservedNames;
-        syncLorPiles(actor);
-        // Prepare the selectable hand before the host asks for next scene's slots.
-        if (!isDefeated(actor)) drawLorPages(actor, actor.lorDeckRules.drawPerScene, rng);
-        return onSceneEndCounterCleanup(actor);
-    });
+    const updatedCombatants = finishRoundPiles({ combatants, prepared, combatantById, reservations,
+        played, destroyedPages, fullLight, rng });
     const result = {
         format: COMBAT_ROUND_RESULT_FORMAT,
         schemaVersion: COMBAT_ROUND_RESULT_SCHEMA_VERSION,
@@ -263,7 +272,7 @@ export function resolveCombatRound(input) {
         rulesHash: input.rulesSnapshot.profileHash,
         combatants: cloneJson(updatedCombatants),
         actionResults,
-        roundSummaries: actionResults.map(result => cloneJson(result.summary)),
+        roundSummaries: actionResults.flatMap(r => [cloneJson(r.summary), ...(r.resolution?.additionalTargets ?? [])]),
         schedule: cloneJson(schedule),
         schedulerState: cloneJson(schedulerState),
         schedulerTrace: cloneJson(schedulerState.events),
@@ -272,6 +281,151 @@ export function resolveCombatRound(input) {
     };
     assertCombatNumericTree(result, 'Combat round result');
     return result;
+}
+
+function reserveLorPages(combatants, schedule, prepared, combatantById) {
+    // A slotted page is unavailable for a second slot or an in-combat discard.
+    const reservations = new Map();
+    const egoSelections = new Set();
+    const hands = new Map(combatants.map(a => [a.id, a.handPages?.slice()]));
+    const budgets = new Map();
+    for (const slot of schedule.slots) {
+        const actor = combatantById.get(slot.actorId);
+        if (!actor.lorDeckRules || slot.skip) continue;
+        const ego = actor.egoPool?.find(entry => entry.pageId === slot.skillId);
+        let page, reservedIndex;
+        if (ego) {
+            const floor = ego.scope === 'floor';
+            const key = JSON.stringify([ego.scope, floor ? actor.faction : actor.id, ego.pageId]);
+            if (egoSelections.has(key) || !isEgoPageAvailable(ego,
+                floor ? actor.floorEmotionLevel : actor.emotionState?.level ?? 0, actor)) throw new Error('E.G.O. unavailable: ' + ego.page.name);
+            egoSelections.add(key);
+            page = ego.page;
+        } else {
+            const index = slot.handIndex === undefined ? actor.handPages.findIndex(p => p.id === slot.skillId)
+                : actor.handPages.indexOf(hands.get(actor.id)[slot.handIndex]);
+            if (index < 0 || actor.handPages[index].id !== slot.skillId) throw controllerError(COMBAT_ROUND_ERROR_CODES.UNKNOWN_SKILL,
+                'LoR page ' + slot.skillId + ' is not available in hand.');
+            page = actor.handPages.splice(index, 1)[0];
+            reservedIndex = (actor.lorReservedPages ??= []).push(page) - 1;
+            (actor.lorReservedNames ??= []).push(page.name || page.id);
+            actor.handCount = actor.handPages.length;
+        }
+        const cost = getEffectivePageCost(page, actor);
+        if (cost) budgets.set(actor, (budgets.get(actor) ?? lorLight(actor)) - cost);
+        reservations.set(slot.slotId, { reservedIndex, cost, ego });
+        prepared.skillBySlotId.set(slot.slotId, page);
+    }
+    for (const [actor, remaining] of budgets) setLorLight(actor, remaining);
+    return reservations;
+}
+
+function applyLorPageRules({ resolution, attacker, defender, attackerSkill, defenderSkill,
+    combatantById, living, schedule, pending, fullLight, cancelSlotIds, extra, round, rng }) {
+    for (const [side, own, other, skill, oldTarget] of [
+        ['attacker', resolution.attacker, resolution.defender, attackerSkill, defender],
+        ['defender', resolution.defender, resolution.attacker, defenderSkill, attacker],
+    ]) {
+        for (const hook of resolution.hookTrace.filter(h => h.side === side)) {
+            for (const entry of hook.trace) {
+                if (entry.op !== 'healHp' || entry.who !== 'all_allies') continue;
+                for (const ally of living(own)) {
+                    if (ally.id !== own.id) ally.hp = Math.min(ally.maxHp, ally.hp + entry.amount);
+                }
+            }
+        }
+        const rules = skill?.pageRules;
+        if (!rules) continue;
+        if (rules.restoreLightOnKill && other.hp === 0) fullLight.add(own.id);
+        if (rules.destroyPendingOnHit && resolution.pageTotals[side].pageDamageDealt > 0) {
+            const choices = schedule.slots.filter(s => s.actorId === other.id && pending(s));
+            if (choices.length) cancelSlotIds.push(choices[rng.int(0, choices.length - 1, 'LoR:destroy-page')].slotId);
+        }
+        if (rules.repeatOnKillOrStagger && own.hp > 0 && (other.hp === 0 || (!oldTarget.staggered && other.staggered))) {
+            const choices = [...combatantById.values()].filter(a => a.hp > 0 && a.id !== other.id && a.faction !== own.faction);
+            if (!choices.length) continue;
+            const target = choices[rng.int(0, choices.length - 1, 'LoR:follow-up')];
+            const follow = resolveLorAction({ attacker: own, attackerSkill: skill, defender: target, round, rng });
+            extra.push(follow);
+            resolution[side] = follow.attacker;
+            combatantById.set(own.id, follow.attacker);
+            combatantById.set(target.id, follow.defender);
+        }
+    }
+}
+
+function settleEgoCooldowns(participants, reservations, combatantById) {
+    for (const [before, after, slot] of participants) {
+        if (!after.lorDeckRules) continue;
+        delete after.currentPageIndex;
+        const coins = after.emotionState.totalCoins - (before.emotionState?.totalCoins ?? 0);
+        const ego = reservations.get(slot?.slotId)?.ego;
+        for (const ally of combatantById.values()) {
+            if (ally.faction !== after.faction || !ally.egoPool) continue;
+            ally.egoPool = ally.egoPool.map(entry => {
+                const own = ally.id === after.id;
+                if (!own && entry.scope !== 'floor') return entry;
+                const [next] = tickEgoCooldowns([entry], coins);
+                return ego?.pageId === entry.pageId ? markEgoPageUsed([next], entry.pageId)[0] : next;
+            });
+        }
+    }
+}
+
+function finishRoundPiles({ combatants, prepared, combatantById, reservations, played, destroyedPages, fullLight, rng }) {
+    const pagesUsed = new Map();
+    for (const [slotId, { reservedIndex, cost, ego }] of reservations) {
+        const actor = combatantById.get(prepared.slotById.get(slotId).actorId);
+        if (played.has(slotId)) pagesUsed.set(actor.id, (pagesUsed.get(actor.id) ?? 0) + 1);
+        if (destroyedPages.has(slotId)) played.add(slotId);
+        if (!played.has(slotId) && cost) setLorLight(actor, Math.min(actor.maxResource ?? Infinity, lorLight(actor) + cost));
+        if (ego) continue;
+        const page = actor.lorReservedPages[reservedIndex];
+        if (!played.has(slotId)) {
+            if (actor.handPages.length < actor.lorDeckRules.insertLimit) actor.handPages.push(page);
+            else actor.deck.unshift(page);
+        } else if (page.keywords?.includes('equip')) actor.deck.push(page);
+        else if (!page.keywords?.includes('exhaust')) actor.discardPile.push(page);
+    }
+    const updatedCombatants = combatants.map(combatant => {
+        const actor = combatantById.get(combatant.id);
+        if (!actor.lorDeckRules) return actor;
+        delete actor.lorReservedNames;
+        delete actor.lorReservedPages;
+        finishLorPiles(actor);
+        const next = onSceneEndStaggerRecovery(onSceneEndCounterCleanup(actor));
+        if (isDefeated(next)) return next;
+        const previous = next.emotionState?.level ?? 0;
+        const locked = next.passives?.some(p => p.emotionLimit <= previous && !next.statusEffects?.[p.releaseStatus]?.stacks);
+        if (!locked) next.emotionState = advanceEmotionLevelIfReady(next.emotionState);
+        const raised = next.emotionState.level > previous;
+        if (next.resource != null) {
+            next.maxResource ??= Math.max(3, lorLight(next));
+            if (raised) next.maxResource = Math.min(9, next.maxResource + 1);
+            setLorLight(next, raised || fullLight.has(next.id) ? next.maxResource : Math.min(next.maxResource, lorLight(next) + 1));
+        }
+        const assimilation = next.statusEffects?.['同化'];
+        if (assimilation && --assimilation.stacks <= 0) {
+            delete next.statusEffects['同化'];
+            next.statuses = next.statuses.filter(s => s !== '同化');
+        }
+        expireSpeedStatuses(next);
+        if (next.nextSceneStatuses || next.sceneStatuses) {
+            const existing = next.statuses ?? [];
+            next.statusEffects ??= {};
+            const expired = new Set(next.sceneStatuses ?? []);
+            for (const key of expired) delete next.statusEffects[key];
+            Object.assign(next.statusEffects, next.nextSceneStatuses);
+            next.sceneStatuses = Object.keys(next.nextSceneStatuses ?? {});
+            next.statuses = [...new Set([...existing.filter(s => !expired.has(s)), ...Object.keys(next.statusEffects)])];
+            next.nextSceneStatuses = {};
+        }
+        const extraDraw = previous === 5 && pagesUsed.get(next.id) >= 2 ? 1 : 0;
+        drawLorPages(next, next.lorDeckRules.drawPerScene + extraDraw, rng);
+        return beginLorScene(next, rng);
+    });
+    syncFloorEgo(updatedCombatants);
+    return updatedCombatants;
 }
 
 function preflightRound({ combatants, schedule, rulesProfile }) {
@@ -305,6 +459,7 @@ function preflightRound({ combatants, schedule, rulesProfile }) {
         campByActor.set(slot.actorId, slot.campId);
         slotIdsByActor.get(slot.actorId).push(slot.slotId);
 
+        if (slot.skip) continue;
         if (!slot.skillId) {
             throw controllerError(
                 COMBAT_ROUND_ERROR_CODES.UNKNOWN_SKILL,
@@ -544,7 +699,7 @@ function assertCombatantFeaturesSupported(combatant) {
 }
 
 function resolveModeAction({
-    round,
+    context, round,
     attacker,
     attackerSkill,
     defender,
@@ -565,6 +720,7 @@ function resolveModeAction({
     }
     if (attacker.mode === COMBAT_MODES.LOR) {
         return resolveLorAction({
+            context: { ...context, disableLevelAdvantage: attacker.system === 'lor' || defender.system === 'lor' },
             round,
             attacker,
             attackerSkill,
@@ -583,7 +739,7 @@ function createInitialCapabilities(combatants, slotIdsByActor) {
     return Object.fromEntries(combatants.map(combatant => {
         const defeated = isDefeated(combatant);
         return [combatant.id, {
-            canAct: !defeated,
+            canAct: !defeated && !combatant.skipRemainingActions,
             canBeTargeted: !defeated,
             defeated,
             cancelSlotIds: defeated ? slotIdsByActor.get(combatant.id) : [],
@@ -594,7 +750,10 @@ function createInitialCapabilities(combatants, slotIdsByActor) {
 function createDefeatCapabilityChanges(combatants, slotIdsByActor) {
     const changes = Object.create(null);
     for (const combatant of combatants) {
-        if (!isDefeated(combatant)) continue;
+        if (!isDefeated(combatant)) {
+            if (combatant.skipRemainingActions) changes[combatant.id] = { canAct: false };
+            continue;
+        }
         changes[combatant.id] = {
             canAct: false,
             canBeTargeted: false,
@@ -666,6 +825,10 @@ function createResolutionSummary(result) {
         skill = result.defenderSkill || '-';
         target = result.attacker.name;
         outcome = '反击命中';
+    } else if (result.mode === 'LoR') {
+        actor = result.attacker.name;
+        skill = [result.attackerSkill, result.defenderSkill].filter(Boolean).join(' / ');
+        target = result.defender.name;
     }
 
     const damage = toAttacker > 0 && toDefender > 0

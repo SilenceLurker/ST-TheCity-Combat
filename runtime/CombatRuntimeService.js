@@ -7,7 +7,9 @@
 
 import { SeededRandom } from '../engine/random.js';
 import { combatantToTableRow, COMBAT_MODES } from '../engine/combatant.js';
-import { startLorDeck } from '../engine/lor-deck.js';
+import { formatHandoff } from './narrative-handoff.js';
+import { beginLorScene } from '../engine/modes/lor.js';
+import { startLorDeck, isEgoPage, syncFloorEgo } from '../engine/lor-deck.js';
 import { validateCodexAsset } from '../codex/block-schema.js';
 import { parseCombatProfiles } from '../engine/seed-parser.js';
 import { CombatReport } from '../engine/report.js';
@@ -82,6 +84,50 @@ export function createCombatRuntimeService({
     const rulesStore = ruleProfileStore || createRuleProfileStore();
 
     let lifecycleTail = Promise.resolve();
+    // Narrative acknowledgements must not advance the combat revision (revision === round).
+    const memoryReports = new Map();
+    function narrative(execution) {
+        assertExecutionContext(execution);
+        const ctx = safeGetContext(getContext);
+        const metadata = ctx?.chatMetadata ?? ctx?.chat_metadata;
+        const key = 'st_thecity_reports_v1';
+        const chatId = execution.expectedChatId;
+        if (metadata) {
+            if (metadata[key]?.chatId !== chatId) metadata[key] = { chatId };
+            return metadata[key];
+        }
+        if (!memoryReports.has(chatId)) memoryReports.set(chatId, { chatId });
+        return memoryReports.get(chatId);
+    }
+    function rowsFor(metadata, book) {
+        const rows = metadata.roundReports?.length ? metadata.roundReports : metadata.latestReport
+            ? [reportRow(metadata.latestReport)] : [];
+        const through = book.encounterId === metadata.encounterId ? book.through ?? 0 : 0;
+        return rows.map(row => ({ ...row, narrated: row.narrated || row.round <= through }));
+    }
+    function reportRow(report, result) {
+        const dice = (result?.actionResults ?? []).flatMap(({ resolution }) => {
+            if (!resolution?.clashes?.length) return [];
+            const rolls = resolution.clashes.map(c => (c.attackTotal ?? '—') + '/' + (c.defenseTotal ?? '—')).join('、');
+            return [rolls];
+        });
+        const text = formatLatestCombatReportMemoryBlock(report).replace('当前可观察状态：', () =>
+            (dice.length ? '逐骰终值（攻/守）' + dice.join(' ｜ ') + '\n' : '') + '当前可观察状态：');
+        return { round: report.round, text: text.length > 4096
+            ? text.slice(0, 3000) + '\n[行动节选]\n' + text.slice(-1000) : text, narrated: false };
+    }
+    function selectReports(rows, scope) {
+        if (!['latest','unseen','full_encounter'].includes(scope)) throw new Error('Unknown report scope.');
+        const selected = scope === 'latest' ? rows.slice(-1) : scope === 'unseen' ? rows.filter(r => !r.narrated) : rows;
+        if (selected.length < 2) return selected[0]?.text ?? '';
+        // Keep the latest state and narrative constraints once, after all earlier actions.
+        const past = selected.slice(0, -1).map(r => r.text.split('当前可观察状态：')[0]
+            .replace('<Amily2_combat_report>', '').trim().slice(0, 900));
+        return selected.at(-1).text.replace('<Amily2_combat_report>', () => '<Amily2_combat_report>\n' + past.join('\n'));
+    }
+    async function saveNarrative() {
+        if (typeof saveMetadata === 'function') await saveMetadata();
+    }
 
     function serializeLifecycle(work) {
         const run = lifecycleTail.then(work, work);
@@ -145,11 +191,13 @@ export function createCombatRuntimeService({
                     if (normalized.kind !== 'skill_lor') throw new TypeError('Expected a LoR combat page.');
                     return normalized;
                 });
-                return startLorDeck({ ...actor, skills: [...actor.skills, ...pages] }, {
-                    deckPageIds: config.deckPageIds ?? keyPage?.deckPageIds,
-                    passives: keyPage?.passives ?? actor.passives,
-                }, rng);
+                return beginLorScene(startLorDeck({ ...actor, ...(keyPage ? { speedDice: keyPage.speedDice } : {}), skills: [...actor.skills, ...pages] }, {
+                    ...actor.lorDeckConfig, ...keyPage, ...config,
+                    deckPageIds: config.deckPageIds ?? keyPage?.deckPageIds ?? actor.lorDeckConfig?.deckPageIds,
+                    passives: config.passives ?? keyPage?.passives ?? actor.passives,
+                }, rng), rng);
             });
+            syncFloorEgo(combatants);
             if (configs.size) throw new Error(`Unknown LoR deck actor: ${configs.keys().next().value}`);
         }
         return {
@@ -197,7 +245,7 @@ export function createCombatRuntimeService({
         if (!Array.isArray(encounter.combatants) || encounter.combatants.length === 0) {
             throw new Error('A combat encounter requires at least one combatant.');
         }
-        const ids = createCombatTemporaryIds(encounter.encounterId);
+        const ids = createCombatTemporaryIds(encounter.encounterId, storage.getWorkspaceNamespace?.() || 'combat');
         const metadata = createCombatTemporaryMetadata({
             encounterId: encounter.encounterId,
             seed: encounter.seed,
@@ -211,6 +259,11 @@ export function createCombatRuntimeService({
             combatants: encounter.combatants,
         });
         assertExecutionContext(execution);
+        const book = narrative(execution);
+        delete book.pendingSettledReport;
+        book.encounterId = encounter.encounterId;
+        book.through = 0;
+        book.generation = (book.generation ?? 0) + 1;
         return createLifecycleDto(workspace, storage.getCapabilities());
     }
 
@@ -263,14 +316,17 @@ export function createCombatRuntimeService({
                 const lorDecks = {};
                 for (const actor of cloned) {
                     if (actor?.mode !== COMBAT_MODES.LOR) continue;
-                    const lorPages = (actor.skills ?? []).filter(skill => skill?.kind === 'skill_lor');
+                    const config = actor.lorDeckConfig;
+                    const lorPages = (actor.skills ?? []).filter(skill => skill?.kind === 'skill_lor'
+                        && !isEgoPage(skill) && !actor.egoPool?.some(e => e.pageId === skill.id)
+                        && !config?.startingHandPageIds?.includes(skill.id));
                     if (!lorPages.length) continue;
                     const pilePages = [
                         ...(actor.handPages ?? []),
                         ...(actor.deck ?? []),
                         ...(actor.discardPile ?? []),
                     ].filter(page => lorPages.some(skill => skill.id === page?.id));
-                    let deckPageIds = pilePages.map(page => page.id);
+                    let deckPageIds = config?.deckPageIds?.length ? config.deckPageIds : pilePages.map(page => page.id);
                     if (!deckPageIds.length) {
                         const deckSize = Number(actor.lorDeckRules?.deckSize) || 9;
                         const maxCopies = Number(actor.lorDeckRules?.copies) || 3;
@@ -292,7 +348,7 @@ export function createCombatRuntimeService({
                         deckPageIds = built;
                     }
                     if (deckPageIds.length) {
-                        lorDecks[actor.id] = { deckPageIds };
+                        lorDecks[actor.id] = { ...config, deckPageIds };
                     }
                 }
                 if (Object.keys(lorDecks).length > 0) {
@@ -353,6 +409,7 @@ export function createCombatRuntimeService({
                 combatants,
                 slots: input.slots,
                 chains: input.chains ?? [],
+                stanceChanges: input.stanceChanges,
             });
             assertRoundResultMatchesWorkspace(result, workspace);
             assertExecutionContext(execution);
@@ -368,6 +425,7 @@ export function createCombatRuntimeService({
                     revision: nextRevision,
                     rngCursor: result.rngCursor,
                     latestReport,
+                    roundReports: [...rowsFor(metadata, narrative(execution)), reportRow(latestReport, result)].slice(-32),
                     reportRevision: nextRevision,
                 },
                 combatants: result.combatants,
@@ -401,15 +459,31 @@ export function createCombatRuntimeService({
             const { metadata, ids } = workspace;
             assertExpectedEncounterRevision(metadata, options, 'Combat end');
             const hadLatestReport = metadata.latestReport !== null;
+            const book = narrative(execution);
+            const outcome = options.retreat ? 'retreat' : 'settled';
+            const message = formatHandoff(metadata.round, outcome, workspace.combatants, metadata.latestReport);
+            const reports = selectReports(rowsFor(metadata, book), options.fullReport ? 'full_encounter' : 'unseen');
+            const pending = (reports || options.fullReport) ? [reports, message].filter(Boolean).join('\n') : '';
+            const previous = book.pendingSettledReport;
+            if (pending) {
+                book.pendingSettledReport = { encounterId: metadata.encounterId, round: metadata.round, outcome, message, text: pending };
+                await saveNarrative();
+                assertExecutionContext(execution);
+            }
             const dropped = await storage.dropWorkspace(execution.chatScope, {
                 groupId: ids.groupId,
                 expectedRevision: workspace.revision,
+            }).catch(async error => {
+                book.pendingSettledReport = previous;
+                await saveNarrative();
+                throw error;
             });
             assertExecutionContext(execution);
             return {
                 schemaVersion: 4,
                 encounterId: metadata.encounterId,
                 active: false,
+                outcome,
                 released: dropped?.dropped === true,
                 releasedTableCount: Number(dropped?.releasedTableCount) || 0,
                 releasedLatestReport: hadLatestReport,
@@ -421,6 +495,36 @@ export function createCombatRuntimeService({
                 rulesHash: metadata.rulesSnapshot.profileHash,
                 storageMode: storage.getCapabilities().mode,
             };
+        });
+    }
+
+    function getCombatReportForPrompt({ scope = 'unseen', receipt } = {}) {
+        const execution = captureExecutionContext();
+        return serializeLifecycle(async () => {
+            const workspace = await storage.readActiveWorkspace(execution.chatScope);
+            const book = narrative(execution);
+            const report = workspace?.metadata ?? book.pendingSettledReport;
+            if (!report) return '';
+            if (receipt) Object.assign(receipt, { chatId: book.chatId, generation: book.generation,
+                encounterId: report.encounterId, round: report.round, active: Boolean(workspace),
+                outcome: workspace ? 'round' : report.outcome,
+                message: workspace ? formatHandoff(report.round, 'round', workspace.combatants, report.latestReport) : report.message });
+            return workspace ? selectReports(rowsFor(report, book), scope) : report.text;
+        });
+    }
+    function markReportsNarrated(receipt) {
+        const execution = captureExecutionContext();
+        return serializeLifecycle(async () => {
+            const workspace = await storage.readActiveWorkspace(execution.chatScope);
+            const book = narrative(execution);
+            const report = workspace?.metadata ?? book.pendingSettledReport;
+            if (!report || (receipt && (receipt.chatId !== book.chatId || receipt.generation !== book.generation
+                || receipt.encounterId !== report.encounterId || receipt.active !== Boolean(workspace)))) return;
+            if (workspace) {
+                book.encounterId = report.encounterId;
+                book.through = Math.max(book.through ?? 0, Math.min(receipt?.round ?? report.round, report.round));
+            } else delete book.pendingSettledReport;
+            await saveNarrative();
         });
     }
 
@@ -482,7 +586,7 @@ export function createCombatRuntimeService({
         restoreEncounter,
         resolveEncounterRound,
         endEncounter,
-        getLatestCombatReportMemoryBlock,
+        getLatestCombatReportMemoryBlock, getCombatReportForPrompt, markReportsNarrated,
         getRoundHistory,
         createRandom: seed => new SeededRandom(seed),
         createReport: round => new CombatReport(round),

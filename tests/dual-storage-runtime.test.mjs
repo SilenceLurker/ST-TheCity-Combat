@@ -40,6 +40,10 @@ function createMockAmily2Bus(userTables = []) {
         getMemoryState: () => structuredClone(userTables),
     });
 
+    function requireNamespace(caller, id) {
+        const prefix = caller.replace(/System$/u, '').replace(/([a-z0-9])([A-Z])/gu, '$1-$2').toLowerCase();
+        if (!id.startsWith(prefix + ':')) throw Object.assign(new Error('Invalid temporary namespace'), { code: 'TABLE_TEMP_NAMESPACE_MISMATCH' });
+    }
     const tableService = {
         listTemporaryGroups(_caller, { namespace } = {}) {
             return Array.from(groups.values())
@@ -48,7 +52,8 @@ function createMockAmily2Bus(userTables = []) {
                     || String(g.groupId || '').startsWith(`${namespace}:`))
                 .map(g => structuredClone(g));
         },
-        createTemporaryGroup(_caller, { groupId, metadata }) {
+        createTemporaryGroup({ caller }, { groupId, metadata }) {
+            requireNamespace(caller, groupId);
             const group = {
                 groupId,
                 revision: 0,
@@ -59,6 +64,8 @@ function createMockAmily2Bus(userTables = []) {
             return structuredClone(group);
         },
         createTemporaryTable({ caller }, { groupId, definition, initialRows = [] }) {
+            requireNamespace(caller, definition.id);
+            assert.equal(definition.id, groupId + ':actors');
             const group = groups.get(groupId);
             const table = {
                 groupId,
@@ -191,6 +198,7 @@ for (const useBus of [false, true]) {
             lorDecks: { '罗兰:1': { pages, deckPageIds: pages.map(p => p.id) } },
         });
         assert.equal(started.storageMode, useBus ? 'amily2-bus' : 'standalone');
+        if (useBus) assert.match([...mock.groups.keys()][0], /^the-city-combat:[a-z0-9]+$/u);
         const [a, b] = started.combatants;
         assert.equal(started.rngCursor.drawCount, 8);
         assert.equal(a.handPages.length, 4);
@@ -222,12 +230,26 @@ for (const useBus of [false, true]) {
             slots[0].skillId = current.combatants[0].handPages[0].id;
             current = await service.resolveEncounterRound({ encounterId: current.encounterId,
                 revision: current.revision, slots, chains: deriveSimpleCombatChains(slots) });
+            if (scene === 2) {
+                const { text, receipt } = await injectLatestCombatReport({ runtimeService: service, setExtensionPrompt() {} });
+                assert.match(text, /第 1 回合[^]*第 2 回合/);
+                await service.markReportsNarrated(receipt);
+                assert.equal(await service.getCombatReportForPrompt(), '');
+                assert.match(await service.getCombatReportForPrompt({ scope: 'latest' }), /第 2 回合/);
+            }
         }
         const afterShuffle = (await service.restoreEncounter({ encounterId: started.encounterId })).combatants[0];
         assert.equal(afterShuffle.handCount, 4);
         assert.equal(afterShuffle.deckCount, 5);
         assert.equal(afterShuffle.discardCount, 0);
         assert.deepEqual([...afterShuffle.handPages, ...afterShuffle.deck].map(p => p.id).sort(), pages.map(p => p.id));
+        await service.endEncounter({ encounterId: current.encounterId, revision: current.revision });
+        if (useBus) assert.equal(mock.groups.size, 0);
+        const settled = await injectLatestCombatReport({ runtimeService: service, setExtensionPrompt() {} });
+        assert.match(settled.text, /第 3 回合[^]*第 6 回合/);
+        assert.doesNotMatch(settled.text, /第 2 回合/);
+        await service.markReportsNarrated(settled.receipt);
+        assert.equal(await service.getCombatReportForPrompt(), '');
     });
 }
 

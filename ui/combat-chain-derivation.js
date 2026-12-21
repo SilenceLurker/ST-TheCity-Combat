@@ -1,85 +1,87 @@
-function initiativeDelta(left, right) {
-    const speedDifference = Number(left.speed) - Number(right.speed);
-    if (speedDifference !== 0) return speedDifference;
-    return Number(left.tieBreak ?? 0) - Number(right.tieBreak ?? 0);
+import { SeededRandom } from '../engine/random.js';
+import { isUsableSpeedDie } from '../engine/lor-speed.js';
+import { getEffectivePageCost, lorLight } from '../engine/lor-deck.js';
+import { slotOptions } from './lor-controls.js';
+import { compareInitiative as initiativeDelta } from '../engine/action-scheduler.js';
+
+// Plan only on a private cursor. Reopening the panel must never reroll combat RNG.
+export function autoAssignNonPlayerSlots(slots, combatants, rng) {
+    const result = slots.map(s => ({ ...s }));
+    const random = rng instanceof SeededRandom ? SeededRandom.restore(rng.snapshot()) : new SeededRandom('slots');
+    const players = combatants.filter(a => a.isPlayer || a.metadata?.theCityExternal?.isPlayer || a.id === 'lorebook_user');
+    if (!players.length) {
+        const leader = combatants.find(a => ['我方','玩家','ally','player'].includes(a.faction));
+        if (leader) players.push(leader);
+    }
+    const shared = new Set();
+    const living = new Map(combatants.filter(a => a.hp > 0).map(a => [a.id, a]));
+    for (const slot of result) {
+        const die = living.get(slot.actorId)?.speedDice?.[slot.speedDieIndex];
+        if (isUsableSpeedDie(die)) continue;
+        Object.assign(slot, { skip: true, skillId: '', targetSlotId: '', speed: 0, infinite: false });
+        delete slot.handIndex;
+    }
+    const offsets = new Map();
+    for (const actor of living.values()) {
+        if (players.includes(actor) || !actor.handPages) continue;
+        const targets = result.filter(s => living.has(s.actorId) && living.get(s.actorId).faction !== actor.faction);
+        const available = slotOptions(actor);
+        const own = result.filter(s => s.actorId === actor.id && isUsableSpeedDie(actor.speedDice?.[s.speedDieIndex]))
+            .sort(compareInitiativeDescending);
+        let light = lorLight(actor);
+        for (const slot of own) {
+            const index = offsets.get(actor.faction) ?? 0;
+            slot.targetSlotId = targets[index % targets.length]?.slotId ?? '';
+            offsets.set(actor.faction, index + 1);
+            const choices = available.filter(p => getEffectivePageCost(p, actor) <= light
+                && !shared.has(JSON.stringify([actor.faction, p.id])));
+            const selected = targets.length && choices.length && !actor.skipRemainingActions
+                ? choices[random.int(0, choices.length - 1, 'LoR:auto')] : null;
+            slot.skillId = selected?.id ?? '';
+            slot.handIndex = selected?.handIndex;
+            slot.skip = !selected;
+            if (!selected) continue;
+            available.splice(available.indexOf(selected), 1);
+            if (selected.egoConfig?.scope === 'floor') shared.add(JSON.stringify([actor.faction, selected.id]));
+            light -= getEffectivePageCost(selected, actor);
+        }
+    }
+    return result;
 }
 
 function compareInitiativeDescending(left, right) {
     return -initiativeDelta(left, right);
 }
 
-/**
- * Convert only unambiguous target graphs into scheduler chains.
- *
- * - A reciprocal pair becomes one clash chain with the lower-initiative slot
- *   as the anchor.
- * - Several faster slots targeting one slower anchor are accepted only when
- *   the anchor reciprocally selects exactly one of them as the clash member.
- * - Ambiguous fan-in is rejected instead of silently becoming one-sided hits.
- */
+// A slot may belong to just one chain. Reserve all reciprocal pairs first,
+// then resolve redirects from fastest to slowest before attaching spare attackers.
 export function deriveSimpleCombatChains(slots = []) {
     if (!Array.isArray(slots)) throw new TypeError('Combat slots must be an array.');
-    const bySlotId = new Map(slots.map(slot => [slot.slotId, slot]));
-    const incoming = new Map(slots.map(slot => [slot.slotId, []]));
-    for (const slot of slots) {
-        if (slot.targetSlotId && incoming.has(slot.targetSlotId)) {
-            incoming.get(slot.targetSlotId).push(slot);
+    const sorted = slots.filter(s => !s.skip && !s.mass).sort(compareInitiativeDescending);
+    const byId = new Map(sorted.map(s => [s.slotId, s]));
+    const taken = new Set();
+    const pairs = [];
+    const faster = (s, target) => Boolean(s.infinite) !== Boolean(target.infinite)
+        ? s.infinite === true : s.speed > target.speed;
+    for (const reciprocal of [true, false]) {
+        for (const member of sorted) {
+            const anchor = byId.get(member.targetSlotId);
+            if (!anchor || anchor === member || taken.has(member) || taken.has(anchor)) continue;
+            if (member.campId && member.campId === anchor.campId) continue;
+            if (reciprocal ? anchor.targetSlotId !== member.slotId || initiativeDelta(member, anchor) <= 0
+                : !faster(member, anchor)) continue;
+            pairs.push({ member, anchor });
+            taken.add(member);
+            taken.add(anchor);
         }
     }
-
-    const chains = [];
-    const consumedMembers = new Set();
-    for (const anchor of slots) {
-        const members = (incoming.get(anchor.slotId) || [])
-            .filter(member => member.slotId !== anchor.slotId)
-            .sort(compareInitiativeDescending);
-        if (members.length === 0) continue;
-
-        const reciprocal = members.find(member => anchor.targetSlotId === member.slotId);
-        if (!reciprocal) {
-            if (members.length > 1) {
-                throw new Error(
-                    `${anchor.slotId} 同时被多个行动槽指向，但没有唯一的互指拼点对象；请填写高级目标链 JSON。`,
-                );
-            }
-            continue;
-        }
-
-        // Scheduler members must all act before the anchor. The reverse pass
-        // of a simple reciprocal pair is skipped; a real invalid fan-in fails.
-        if (members.some(member => initiativeDelta(member, anchor) <= 0)) {
-            if (members.length > 1) {
-                throw new Error(
-                    `${anchor.slotId} 的自动链包含不高于锚点速度的成员；请显式填写高级目标链 JSON。`,
-                );
-            }
-            continue;
-        }
-        if (members.some(member => consumedMembers.has(member.slotId))) {
-            throw new Error('行动槽同时属于多个自动目标链，请显式填写高级目标链 JSON。');
-        }
-
-        for (const member of members) consumedMembers.add(member.slotId);
-        chains.push({
-            chainId: `auto:${anchor.slotId}`,
-            anchorSlotId: anchor.slotId,
-            orderedSlotIds: members.map(member => member.slotId),
-            clashSlotId: reciprocal.slotId,
-        });
-    }
-
-    for (const slot of slots) {
-        const target = bySlotId.get(slot.targetSlotId);
-        if (!target || target.targetSlotId !== slot.slotId) continue;
-        const covered = chains.some(chain => (
-            chain.anchorSlotId === slot.slotId
-            || chain.anchorSlotId === target.slotId
-        ));
-        if (!covered) {
-            throw new Error(`${slot.slotId} 与 ${target.slotId} 的互指关系无法自动生成合法拼点链。`);
-        }
-    }
-    return chains;
+    return pairs.map(({ member, anchor }) => ({
+        chainId: 'auto:' + anchor.slotId,
+        anchorSlotId: anchor.slotId,
+        orderedSlotIds: sorted.filter(s => s === member || (!taken.has(s) && s.targetSlotId === anchor.slotId
+            && member.campId === s.campId && faster(s, anchor))).map(s => s.slotId),
+        clashSlotId: member.slotId,
+    }));
 }
 
 export default deriveSimpleCombatChains;
