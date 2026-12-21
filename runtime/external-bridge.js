@@ -74,12 +74,26 @@ function fallbackPresetLoadout(system, label) {
     };
 }
 
+function hasCustomResistances(rawRes) {
+    if (!rawRes || typeof rawRes !== 'object') return false;
+    const keys = ['slash', 'pierce', 'blunt', '斩击', '突刺', '打击'];
+    for (const k of keys) {
+        if (rawRes[k] === undefined || rawRes[k] === null || rawRes[k] === '') continue;
+        const v = Number(rawRes[k]);
+        if (Number.isFinite(v) && v >= 0 && v <= 2 && Math.abs(v - 1) > 1e-6) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function normalizeResistances(rawRes) {
     const src = rawRes && typeof rawRes === 'object' ? rawRes : {};
     const pick = (keys, fallback = 1) => {
         for (const k of keys) {
+            if (src[k] === undefined || src[k] === null || src[k] === '') continue;
             const v = Number(src[k]);
-            if (Number.isFinite(v) && v >= 0.25 && v <= 2) return v;
+            if (Number.isFinite(v)) return Math.max(0, Math.min(2, v));
         }
         return fallback;
     };
@@ -87,6 +101,132 @@ function normalizeResistances(rawRes) {
         slash: pick(['slash', '斩击'], 1),
         pierce: pick(['pierce', '突刺'], 1),
         blunt: pick(['blunt', '打击'], 1),
+    };
+}
+
+const KNOWN_CHARACTER_ALIASES = Object.freeze([
+    ['玛尔库特', 'malkuth', '历史层'],
+    ['耶索德', 'yesod', '科技层'],
+    ['霍德', 'hod', '文学层'],
+    ['内察赫', 'netzach', '艺术层'],
+    ['蒂法', 'tiphereth', '自然层', '自然科学层'],
+    ['切塞德', 'chesed', '社会层', '社会科学层'],
+    ['卡莉', 'gebura', '殷红迷雾', '语言层'],
+    ['比娜', 'binah', '加里翁', '哲学层'],
+    ['霍克玛', 'hokma', '宗教层'],
+    ['罗兰', 'roland', '总类层', '漆黑噤默'],
+]);
+
+function normalizeAliasToken(value) {
+    return String(value ?? '').trim().toLowerCase();
+}
+
+function extractCoreTokens(coreAsset) {
+    const tokens = new Set();
+    const rawName = normalizeAliasToken(coreAsset?.name);
+    if (rawName) tokens.add(rawName);
+    if (Array.isArray(coreAsset?.tags)) {
+        for (const tag of coreAsset.tags) {
+            const t = normalizeAliasToken(tag);
+            if (!t || ['lor', 'lc', '核心书页', '人格', '图书馆', '通用', '司书'].includes(t)) continue;
+            tokens.add(t);
+        }
+    }
+    // Expand known Sephirah / Librarian aliases when core name or tags mention any alias in a group.
+    const combined = [rawName, ...(Array.isArray(coreAsset?.tags) ? coreAsset.tags.map(normalizeAliasToken) : [])].join(' ');
+    for (const group of KNOWN_CHARACTER_ALIASES) {
+        if (group.some(alias => combined.includes(normalizeAliasToken(alias)))) {
+            for (const alias of group) tokens.add(normalizeAliasToken(alias));
+        }
+    }
+    return [...tokens];
+}
+
+/**
+ * Build a name/alias matcher from combined global collection + character book assets
+ * so multi-enemy receptions automatically equip each Librarian/character's own deck.
+ */
+export function buildNamedLoadoutIndex(assets = [], system = 'lor') {
+    const isLor = system === 'lor';
+    const coreKind = isLor ? 'key_page_lor' : 'identity_lc';
+    const skillKind = isLor ? 'skill_lor' : 'skill_lc';
+    const skillsById = new Map();
+    const cores = [];
+    const seenCoreIds = new Set();
+
+    for (const item of Array.isArray(assets) ? assets : []) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.kind === skillKind && item.id) {
+            if (!skillsById.has(item.id)) skillsById.set(item.id, item);
+        } else if (item.kind === coreKind && item.id && !seenCoreIds.has(item.id)) {
+            seenCoreIds.add(item.id);
+            cores.push(item);
+        }
+    }
+
+    const specificEntries = [];
+    let genericAssistantCore = null;
+
+    for (const core of cores) {
+        const nameLower = normalizeAliasToken(core.name);
+        const tagLowers = Array.isArray(core.tags) ? core.tags.map(normalizeAliasToken) : [];
+        const isAssistant = nameLower.includes('助理司书') || tagLowers.includes('助理司书');
+        if (isAssistant) {
+            if (!genericAssistantCore) genericAssistantCore = core;
+            continue;
+        }
+        specificEntries.push({ core, tokens: extractCoreTokens(core) });
+    }
+
+    function assembleLoadout(core, ownerName) {
+        if (!core) return null;
+        const pageIds = [];
+        const pushUnique = id => {
+            if (typeof id === 'string' && id && !pageIds.includes(id)) pageIds.push(id);
+        };
+        if (isLor) {
+            for (const id of Array.isArray(core.deckPageIds) ? core.deckPageIds : []) pushUnique(id);
+            for (const id of Array.isArray(core.exclusivePageIds) ? core.exclusivePageIds : []) pushUnique(id);
+            const lorSkills = pageIds.map(id => skillsById.get(id)).filter(Boolean);
+            if (!lorSkills.length) return null;
+            return { ownerName, activeKeyPage: core, lorSkills };
+        }
+        for (const id of Object.values(core.skillSlots || {})) pushUnique(id);
+        const lcSkills = pageIds.map(id => skillsById.get(id)).filter(Boolean);
+        if (!lcSkills.length) return null;
+        return { ownerName, activeIdentity: core, lcSkills };
+    }
+
+    return {
+        coreCount: cores.length,
+        skillCount: skillsById.size,
+        find(unitName) {
+            const target = normalizeAliasToken(unitName);
+            if (!target) return null;
+            // Assistant librarians often include the floor name (e.g. "语言层助理司书甲"),
+            // so match the generic assistant core before floor-level aliases.
+            if (target.includes('助理司书') && genericAssistantCore) {
+                return assembleLoadout(genericAssistantCore, String(unitName || genericAssistantCore.name).trim());
+            }
+            let bestCore = null;
+            let bestScore = 0;
+            for (const entry of specificEntries) {
+                for (const tok of entry.tokens) {
+                    if (!tok) continue;
+                    if (target === tok) {
+                        const score = 1000 + tok.length;
+                        if (score > bestScore) { bestScore = score; bestCore = entry.core; }
+                    } else if (tok.length >= 2 && target.includes(tok)) {
+                        const score = 500 + tok.length;
+                        if (score > bestScore) { bestScore = score; bestCore = entry.core; }
+                    }
+                }
+            }
+            if (!bestCore && target.includes('司书') && genericAssistantCore) {
+                bestCore = genericAssistantCore;
+            }
+            return bestCore ? assembleLoadout(bestCore, String(unitName || bestCore.name).trim()) : null;
+        },
     };
 }
 
@@ -147,6 +287,13 @@ export function normalizeExternalCombatants({
     const metaMap = new Map();
     const usedIds = new Set();
     let enemyMatchedCharLoadout = false;
+    const combinedNamedAssets = [
+        ...(Array.isArray(lorebookLoadouts?.collectionAssets) ? lorebookLoadouts.collectionAssets : []),
+        ...(Array.isArray(lorebookLoadouts?.character?.assets) ? lorebookLoadouts.character.assets : []),
+    ];
+    const namedIndex = combinedNamedAssets.length > 0
+        ? buildNamedLoadoutIndex(combinedNamedAssets, system)
+        : null;
 
     const combatants = list.map((raw, index) => {
         const name = String(raw?.name ?? raw?.名称 ?? `单位${index + 1}`).trim() || `单位${index + 1}`;
@@ -178,7 +325,9 @@ export function normalizeExternalCombatants({
         const attackLevel = Math.max(1, Math.round(safeNumber(raw?.attackLevel ?? raw?.攻击等级 ?? level, level)));
         const defenseLevel = Math.max(1, Math.round(safeNumber(raw?.defenseLevel ?? raw?.防御等级 ?? level, level)));
         const sanity = Math.max(-45, Math.min(45, Math.round(safeNumber(raw?.sanity ?? raw?.理智值 ?? 0, 0))));
-        const hpResistances = normalizeResistances(raw?.physicalResistances ?? raw?.物理抗性 ?? raw?.hpResistances);
+        const rawHpRes = raw?.physicalResistances ?? raw?.物理抗性 ?? raw?.hpResistances;
+        const rawStaggerRes = raw?.staggerResistances ?? raw?.混乱抗性;
+        const hpResistances = normalizeResistances(rawHpRes);
         const statuses = normalizeStatuses(raw?.statuses ?? raw?.状态效果);
 
         const hasLoadoutSkills = (ld, sys) => {
@@ -191,16 +340,23 @@ export function normalizeExternalCombatants({
         let loadout = null;
         if (isPlayer && hasLoadoutSkills(lorebookLoadouts?.persona, system)) {
             loadout = lorebookLoadouts.persona;
-        } else if (
-            !isPlayer
+        } else if (!isPlayer && hasLoadoutSkills(lorebookLoadouts?.byName?.[name], system)) {
+            loadout = lorebookLoadouts.byName[name];
+        } else if (!isPlayer && namedIndex) {
+            const matched = namedIndex.find(name);
+            if (hasLoadoutSkills(matched, system)) {
+                loadout = matched;
+            }
+        }
+        if (
+            !loadout
+            && !isPlayer
             && faction === '敌方'
             && !enemyMatchedCharLoadout
             && hasLoadoutSkills(lorebookLoadouts?.character, system)
         ) {
             loadout = lorebookLoadouts.character;
             enemyMatchedCharLoadout = true;
-        } else if (hasLoadoutSkills(lorebookLoadouts?.byName?.[name], system)) {
-            loadout = lorebookLoadouts.byName[name];
         }
 
         if (!loadout) {
@@ -215,11 +371,14 @@ export function normalizeExternalCombatants({
         }
 
         const actor = buildCombatantFromLoadout({ id, name, faction, system, loadout });
+        const hasKeyPage = Boolean(system === 'lor' && loadout?.activeKeyPage);
         actor.hp = scaledHp.hp;
         actor.maxHp = scaledHp.maxHp;
         actor.attackLevel = attackLevel;
         actor.defenseLevel = defenseLevel;
-        actor.hpResistances = hpResistances;
+        if (hasCustomResistances(rawHpRes) || !hasKeyPage) {
+            actor.hpResistances = hpResistances;
+        }
         if (statuses.length > 0) actor.statuses = statuses;
 
         if (system === 'lor') {
@@ -229,7 +388,13 @@ export function normalizeExternalCombatants({
                 : 1;
             actor.maxStagger = scaledMaxStagger;
             actor.stagger = Math.round(scaledMaxStagger * staggerRemainingRatio);
-            actor.staggerResistances = hpResistances;
+            if (hasCustomResistances(rawStaggerRes)) {
+                actor.staggerResistances = normalizeResistances(rawStaggerRes);
+            } else if (!hasKeyPage) {
+                actor.staggerResistances = rawStaggerRes && typeof rawStaggerRes === 'object' && Object.keys(rawStaggerRes).length > 0
+                    ? normalizeResistances(rawStaggerRes)
+                    : hpResistances;
+            }
         } else {
             actor.sanity = sanity;
             actor.sp = sanity;
@@ -352,11 +517,14 @@ export function createExternalCombatBridge({
             return {};
         }
         try {
-            const [persona, character] = await Promise.all([
+            const [persona, character, collectionAssets] = await Promise.all([
                 host.readCombatLoadout({ scope: 'persona', system }).catch(() => null),
                 host.readCombatLoadout({ scope: 'character', system }).catch(() => null),
+                typeof host.listCollection === 'function'
+                    ? host.listCollection().catch(() => [])
+                    : Promise.resolve([]),
             ]);
-            return { persona, character };
+            return { persona, character, collectionAssets: Array.isArray(collectionAssets) ? collectionAssets : [] };
         } catch {
             return {};
         }

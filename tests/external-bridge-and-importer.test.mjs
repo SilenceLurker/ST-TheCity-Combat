@@ -263,3 +263,124 @@ test('createExternalCombatBridge supports LC mode and forceReplace of existing e
     assert.equal(second.encounter.combatants[0].mode, 'LC');
     assert.equal(second.encounter.combatants[0].sanity, 15);
 });
+
+test('normalizeExternalCombatants keeps independent HP/stagger resistances and respects activeKeyPage priority', () => {
+    const customKeyPage = validateCodexAsset({
+        kind: 'key_page_lor',
+        id: 'test.key_page.independent_res',
+        name: '双抗性核心书页',
+        maxHp: 110,
+        maxStagger: 60,
+        hpResistances: { slash: 0.5, pierce: 1.5, blunt: 1 },
+        staggerResistances: { slash: 1.5, pierce: 0.5, blunt: 1 },
+    });
+    const customLorSkill = validateCodexAsset({
+        kind: 'skill_lor',
+        id: 'test.skill.independent_res',
+        name: '测试斩击',
+        cost: 1,
+        range: 'melee',
+        dice: [{ category: 'offense', dieType: 'slash', min: 4, max: 8 }],
+    });
+
+    const { combatants } = normalizeExternalCombatants({
+        mode: 'lor',
+        units: [
+            {
+                id: 'kp_user',
+                name: '核心书页玩家',
+                isPlayer: true,
+                hp: 110,
+                maxHp: 110,
+                physicalResistances: { 斩击: 1, 突刺: 1, 打击: 1 },
+                staggerResistances: { 斩击: 1, 突刺: 1, 打击: 1 },
+            },
+            {
+                id: 'ext_enemy',
+                name: '独立抗性对手',
+                faction: '敌人',
+                hp: 120,
+                maxHp: 120,
+                physicalResistances: { 斩击: 0.5, 突刺: 1, 打击: 1.5 },
+                staggerResistances: { 斩击: 1.5, 突刺: 0.5, 打击: 1 },
+            },
+        ],
+        lorebookLoadouts: {
+            persona: { ownerName: '核心书页玩家', activeKeyPage: customKeyPage, lorSkills: [customLorSkill] },
+            character: null,
+        },
+    });
+
+    // External default all-1s must NOT overwrite activeKeyPage's custom HP/stagger resistances.
+    assert.deepEqual(combatants[0].hpResistances, { slash: 0.5, pierce: 1.5, blunt: 1 });
+    assert.deepEqual(combatants[0].staggerResistances, { slash: 1.5, pierce: 0.5, blunt: 1 });
+    // External custom independent HP & stagger resistances must stay distinct.
+    assert.deepEqual(combatants[1].hpResistances, { slash: 0.5, pierce: 1, blunt: 1.5 });
+    assert.deepEqual(combatants[1].staggerResistances, { slash: 1.5, pierce: 0.5, blunt: 1 });
+});
+
+test('normalizeExternalCombatants passes through 0.1 and 0.0 immunity resistances without falling back to 1.0', () => {
+    const { combatants } = normalizeExternalCombatants({
+        mode: 'lor',
+        units: [
+            {
+                id: 'tank',
+                name: '默心',
+                isPlayer: true,
+                hp: 130,
+                maxHp: 130,
+                physicalResistances: { 斩击: 0.1, 突刺: 0.0, 打击: 0.25 },
+                staggerResistances: { 斩击: 0.1, 突刺: 0.1, 打击: 0.25 },
+            },
+        ],
+    });
+    assert.deepEqual(combatants[0].hpResistances, { slash: 0.1, pierce: 0, blunt: 0.25 });
+    assert.deepEqual(combatants[0].staggerResistances, { slash: 0.1, pierce: 0.1, blunt: 0.25 });
+});
+
+test('normalizeExternalCombatants auto-matches named Sephirah and assistant librarian decks from collectionAssets', () => {
+    const geburaPage = validateCodexAsset({
+        kind: 'skill_lor', id: 'geb.slash', name: '大刀纵斩', cost: 2, range: 'melee',
+        dice: [{ category: 'offense', dieType: 'slash', min: 10, max: 18 }],
+    });
+    const binahPage = validateCodexAsset({
+        kind: 'skill_lor', id: 'bin.fairy', name: '妖灵', cost: 1, range: 'ranged',
+        dice: [{ category: 'offense', dieType: 'pierce', min: 4, max: 7 }],
+    });
+    const assistantPage = validateCodexAsset({
+        kind: 'skill_lor', id: 'asst.guard', name: '制式迎击', cost: 1, range: 'melee',
+        dice: [{ category: 'defense', dieType: 'block', min: 4, max: 8 }],
+    });
+    const geburaCore = validateCodexAsset({
+        kind: 'key_page_lor', id: 'kp.gebura', name: '卡莉 · 殷红迷雾', maxHp: 150, maxStagger: 85,
+        tags: ['LoR', '卡莉', 'Gebura', '殷红迷雾', '语言层'],
+        deckPageIds: ['geb.slash'],
+    });
+    const binahCore = validateCodexAsset({
+        kind: 'key_page_lor', id: 'kp.binah', name: '比娜 · 哲学层', maxHp: 145, maxStagger: 80,
+        tags: ['LoR', '比娜', 'Binah', '加里翁', '哲学层'],
+        deckPageIds: ['bin.fairy'],
+    });
+    const assistantCore = validateCodexAsset({
+        kind: 'key_page_lor', id: 'kp.assistant', name: '图书馆助理司书', maxHp: 92, maxStagger: 50,
+        tags: ['LoR', '助理司书'],
+        deckPageIds: ['asst.guard'],
+    });
+
+    const { combatants } = normalizeExternalCombatants({
+        mode: 'lor',
+        units: [
+            { id: 'u1', name: '默心', isPlayer: true, hp: 130, maxHp: 130 },
+            { id: 'e1', name: '卡莉', faction: '敌人', hp: 150, maxHp: 150 },
+            { id: 'e2', name: 'Binah', faction: '敌人', hp: 145, maxHp: 145 },
+            { id: 'e3', name: '语言层助理司书甲', faction: '敌人', hp: 92, maxHp: 92 },
+        ],
+        lorebookLoadouts: {
+            collectionAssets: [geburaCore, geburaPage, binahCore, binahPage, assistantCore, assistantPage],
+        },
+    });
+
+    assert.equal(combatants[1].skills[0].id, 'geb.slash');
+    assert.equal(combatants[2].skills[0].id, 'bin.fairy');
+    assert.equal(combatants[3].skills[0].id, 'asst.guard');
+});
