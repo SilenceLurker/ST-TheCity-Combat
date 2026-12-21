@@ -32,7 +32,7 @@ export function hasLcBlockHooks(asset) {
 const changedFields = {
     dealHpDamage: ['hp', 'shield'], healHp: ['hp'], dealStaggerDamage: ['stagger'], healStagger: ['stagger'],
     modifySp: ['sp'], modifyResource: ['resource'], addShield: ['shield'], drawCards: ['handCount', 'deckCount', 'cardsDrawn'],
-    discardCards: ['handCount', 'discardCount', 'cardsDiscarded'], applyStatus: ['statuses', 'nextSceneStatuses'],
+    discardCards: ['handCount', 'discardCount', 'cardsDiscarded', 'deckCount'], applyStatus: ['statuses', 'nextSceneStatuses'],
     consumeStatus: ['statuses'], scaleStatus: ['statuses'], triggerStatusNow: ['statuses'],
 };
 const sandboxDefaults = ['stagger', 'maxStagger', 'sp', 'resource', 'maxResource', 'shield', 'cardsDrawn',

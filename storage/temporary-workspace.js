@@ -4,6 +4,7 @@ import {
     formatCombatantResource,
 } from '../engine/combatant.js';
 import { SeededRandom } from '../engine/random.js';
+import { LOR_DECK_LIMITS, syncLorPiles } from '../engine/lor-deck.js';
 import {
     createCombatRuleSnapshot,
     verifyCombatRuleSnapshot,
@@ -234,6 +235,24 @@ export function restoreCombatantsFromTemporaryTable(snapshot, ids) {
             passives,
             skills,
         });
+        if (metadata.theCityLorDeck?.version === 1) {
+            restoreLorPiles(restored, metadata.theCityLorDeck);
+            delete metadata.theCityLorDeck;
+        }
+        if (metadata.theCityStructuredState && isPlainObject(metadata.theCityStructuredState)) {
+            const extra = metadata.theCityStructuredState;
+            delete metadata.theCityStructuredState;
+            if (extra.system !== undefined) restored.system = extra.system;
+            for (const key of [
+                'stagger', 'maxStagger', 'staggered', 'hpResistances', 'staggerResistances',
+                'speedDice', 'speedMin', 'speedMax', 'defenseLevelOffset', 'staggerThresholds',
+                'combatPassives', 'supportPassives', 'counterDice', 'persistCounterDiceThisScene',
+                'statusEffects', 'nextSceneStatuses', 'maxResource', 'sp',
+            ]) {
+                if (extra[key] !== undefined) restored[key] = extra[key];
+            }
+            if (extra.numericResource !== undefined) restored.resource = extra.numericResource;
+        }
         return {
             ...restored,
             ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
@@ -369,6 +388,58 @@ export function formatLatestCombatReportMemoryBlock(report) {
         : `${output.slice(0, MAX_MEMORY_BLOCK_CHARS - 32)}\n[战报已按安全上限截断]\n</Amily2_combat_report>`;
 }
 
+// Store only references in the existing metadata column. Full pages live in skillsJson.
+function combatantMetadata(actor) {
+    const metadata = isPlainObject(actor.metadata) ? { ...actor.metadata } : {};
+    if (actor.lorDeckRules) {
+        const ids = pages => pages.map(page => page.id);
+        metadata.theCityLorDeck = {
+            version: 1, rules: actor.lorDeckRules, hand: ids(actor.handPages),
+            deck: ids(actor.deck), discard: ids(actor.discardPile),
+            cardsDrawn: actor.cardsDrawn, cardsDiscarded: actor.cardsDiscarded,
+        };
+    }
+    if (actor.system === 'lor' || actor.system === 'lc') {
+        const structured = { system: actor.system };
+        for (const key of [
+            'stagger', 'maxStagger', 'staggered', 'hpResistances', 'staggerResistances',
+            'speedDice', 'speedMin', 'speedMax', 'defenseLevelOffset', 'staggerThresholds',
+            'combatPassives', 'supportPassives', 'counterDice', 'persistCounterDiceThisScene',
+            'statusEffects', 'nextSceneStatuses', 'maxResource', 'sp',
+        ]) {
+            if (actor[key] !== undefined) structured[key] = cloneJson(actor[key]);
+        }
+        if (typeof actor.resource === 'number' && Number.isFinite(actor.resource)) {
+            structured.numericResource = actor.resource;
+        }
+        metadata.theCityStructuredState = structured;
+    }
+    return metadata;
+}
+
+function restoreLorPiles(actor, saved) {
+    const limits = saved.rules;
+    for (const [key, base] of Object.entries(LOR_DECK_LIMITS)) {
+        if (!Number.isSafeInteger(limits?.[key]) || limits[key] < base || limits[key] > 64) {
+            throw new RangeError(`Invalid saved LoR deck limit: ${key}`);
+        }
+    }
+    if (actor.mode !== COMBAT_MODES.LOR || saved.hand.length > limits.insertLimit
+        || limits.handLimit > limits.insertLimit) throw new RangeError('Invalid saved LoR hand.');
+    const catalog = new Map(actor.skills.map(page => [page.id, page]));
+    const pages = ids => ids.map(id => {
+        if (!catalog.has(id)) throw new Error(`Unknown saved LoR deck page: ${id}`);
+        return cloneJson(catalog.get(id));
+    });
+    actor.lorDeckRules = limits;
+    actor.handPages = pages(saved.hand);
+    actor.deck = pages(saved.deck);
+    actor.discardPile = pages(saved.discard);
+    actor.cardsDrawn = nonNegativeSafeInteger(saved.cardsDrawn, 'LoR draws');
+    actor.cardsDiscarded = nonNegativeSafeInteger(saved.cardsDiscarded, 'LoR discards');
+    syncLorPiles(actor);
+}
+
 function combatantToTemporaryValues(combatant) {
     if (!isPlainObject(combatant)) {
         throw workspaceError(
@@ -390,7 +461,9 @@ function combatantToTemporaryValues(combatant) {
         speed: String(strictInteger(combatant.speed, 'Combat speed')),
         sanity: String(strictInteger(combatant.sanity ?? 0, 'Combat sanity')),
         resource: boundedText(
-            formatCombatantResource(combatant),
+            typeof combatant.resource === 'number' && normalizeStoredMode(combatant.mode) === COMBAT_MODES.LOR
+                ? `光芒:${combatant.resource}`
+                : formatCombatantResource(combatant),
             'Combat resource',
             MAX_REPORT_TEXT_CHARS,
         ),
@@ -408,7 +481,7 @@ function combatantToTemporaryValues(combatant) {
             'Combat skills',
         ),
         metadataJson: stringifyBoundedJson(
-            isPlainObject(combatant.metadata) ? combatant.metadata : {},
+            combatantMetadata(combatant),
             'Combat metadata',
         ),
     };
@@ -537,12 +610,16 @@ function normalizeIds(ids) {
     return { groupId, actorTableId };
 }
 
+function normalizeStoredMode(mode) {
+    return String(mode ?? '').trim().toUpperCase() === 'LOR' ? COMBAT_MODES.LOR : mode;
+}
+
 function normalizeSourceKind(value) {
     const kind = String(value ?? '');
-    if (kind !== 'legacy-text' && kind !== 'table-selection') {
+    if (kind !== 'legacy-text' && kind !== 'table-selection' && kind !== 'lorebook-loadout') {
         throw workspaceError(
             'COMBAT_TEMP_SOURCE_KIND_INVALID',
-            'Combat sourceKind must be legacy-text or table-selection.',
+            'Combat sourceKind must be legacy-text, table-selection, or lorebook-loadout.',
         );
     }
     return kind;

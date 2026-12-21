@@ -10,6 +10,7 @@ import {
     ASSET_LICENSES,
     BLOCK_CATALOG,
     BLOCK_CATALOG_BY_OP,
+    BLOCK_LIMITS,
     CARD_ROLES,
     CODEX_SCHEMA_VERSION,
     DEFAULT_ASSET_LICENSE,
@@ -33,6 +34,14 @@ import {
 import { getLocale, hasKey, setLocale, t } from '../i18n/index.js';
 import { BUILTIN_CODEX_PRESETS } from '../codex/presets.js';
 import { initDesignerTutorial } from './designer-tutorial.js';
+import { resolveLorAction } from '../engine/modes/lor.js';
+import { resolveLcAction } from '../engine/modes/lc.js';
+import { SeededRandom } from '../engine/random.js';
+import { getLorebookBridge } from './lorebook-bridge-client.js';
+import {
+    importExternalAssetsToBridge,
+    parseExternalImportPayload,
+} from '../codex/external-importer.js';
 
 const LOCALE_STORAGE_KEY = 'st_thecity_combat_locale_v1';
 
@@ -76,9 +85,14 @@ const FIELD_LABEL_ZH = Object.freeze({
     minDelta: '下限变化',
     maxDelta: '上限变化',
     dieType: '骰子类型',
+    category: '骰子类别',
     min: '最小点数',
     max: '最大点数',
     percent: '伤害百分比(%)',
+    destination: '弃置去向',
+    maxDice: '最多吸收骰数',
+    pageId: '目标书页 ID',
+    targetCount: '随机目标数',
 });
 
 const OPTION_LABEL_ZH = Object.freeze({
@@ -88,7 +102,9 @@ const OPTION_LABEL_ZH = Object.freeze({
     all_allies: '全体友方',
     all_enemies: '全体敌方',
     lowest_hp_ally: '体力最低友方',
-    // damageType / dieType 伤害来源与骰子类型
+    random_allies: '随机友方',
+    random_enemies: '随机敌方',
+    // damageType / dieType / category
     status: '状态伤害',
     slash: '斩击',
     pierce: '穿刺',
@@ -96,6 +112,9 @@ const OPTION_LABEL_ZH = Object.freeze({
     true: '真实伤害',
     block: '格挡',
     evade: '闪避',
+    offense: '进攻骰',
+    defense: '防御骰',
+    counter: '待机反击骰',
     // timing 生效时机
     this_scene: '本幕生效',
     next_scene: '下一幕生效',
@@ -103,10 +122,13 @@ const OPTION_LABEL_ZH = Object.freeze({
     ceil: '向上取整',
     floor: '向下取整',
     round: '四舍五入',
-    // strategy 弃牌策略
+    // strategy / destination 弃牌策略与去向
     lowest_cost: '最低费手牌',
     highest_cost: '最高费手牌',
     random: '随机手牌',
+    same_name: '仅同名手牌',
+    discard: '弃牌堆',
+    deck_bottom: '牌库底部',
     // stacks / count 维度
     stacks: '层数 / 强度',
     count: '次数 (LC)',
@@ -122,6 +144,7 @@ function localizeOptionLabel(value) {
 }
 
 const LOR_HOOK_LABELS = {
+    onClashStart: '拼点开始 (onClashStart)',
     onRoll: '投掷时 (onRoll)',
     onClashWin: '拼点胜利 (onClashWin)',
     onClashLose: '拼点失败 (onClashLose)',
@@ -132,6 +155,7 @@ const LOR_HOOK_LABELS = {
 };
 
 const LOR_KEYWORD_LABELS = {
+    equip: '装备书页（准备期即效回卡池，无战斗骰子）',
     exhaust: '佚亡（使用后本场移除）',
     singleton: '独一（卡组无重复书页）',
     fleeting: '临时（幕末未使用则消失）',
@@ -202,6 +226,59 @@ function createBlankAsset(kind) {
                 { coinKind: 'normal', onHit: [], onHeadsHit: [], onTailsHit: [] },
                 { coinKind: 'normal', onHit: [], onHeadsHit: [], onTailsHit: [] },
             ],
+        };
+    }
+    if (kind === ASSET_KINDS.KEY_PAGE_LOR) {
+        return {
+            schemaVersion: CODEX_SCHEMA_VERSION,
+            kind: ASSET_KINDS.KEY_PAGE_LOR,
+            id: 'lor.key_page.custom_1',
+            name: '自定义核心书页',
+            system: 'lor',
+            cardRole: 'player',
+            description: '',
+            rpDescription: '',
+            tags: ['LoR', '核心书页'],
+            author: '',
+            version: '1.0.0',
+            license: DEFAULT_ASSET_LICENSE,
+            level: 10,
+            maxHp: 80,
+            maxStagger: 40,
+            maxLight: 3,
+            speedDice: [{ min: 2, max: 6 }],
+            hpResistances: { slash: 1, pierce: 1, blunt: 1 },
+            staggerResistances: { slash: 1, pierce: 1, blunt: 1 },
+            passiveCostLimit: 8,
+            passives: [],
+            exclusivePageIds: [],
+            deckPageIds: [],
+        };
+    }
+    if (kind === ASSET_KINDS.IDENTITY_LC) {
+        return {
+            schemaVersion: CODEX_SCHEMA_VERSION,
+            kind: ASSET_KINDS.IDENTITY_LC,
+            id: 'lc.identity.custom_1',
+            name: '自定义 LC 人格',
+            system: 'lc',
+            cardRole: 'player',
+            description: '',
+            rpDescription: '',
+            tags: ['LC', '人格'],
+            author: '',
+            version: '1.0.0',
+            license: DEFAULT_ASSET_LICENSE,
+            level: 15,
+            maxHp: 150,
+            speedMin: 3,
+            speedMax: 6,
+            defenseLevelOffset: 0,
+            staggerThresholds: [0.7, 0.4],
+            hpResistances: { slash: 1, pierce: 1, blunt: 1 },
+            skillSlots: { skill1Id: '', skill2Id: '', skill3Id: '', defenseSkillId: '' },
+            combatPassives: [],
+            supportPassives: [],
         };
     }
     return clone(BUILTIN_CODEX_PRESETS[0]);
@@ -564,7 +641,7 @@ function renderMetadataSection() {
     licWrap.appendChild(licSel);
     grid.appendChild(licWrap);
 
-    if (currentAsset.kind === ASSET_KINDS.SKILL_LOR || currentAsset.kind === ASSET_KINDS.SKILL_LC) {
+    if ([ASSET_KINDS.SKILL_LOR, ASSET_KINDS.SKILL_LC, ASSET_KINDS.KEY_PAGE_LOR, ASSET_KINDS.IDENTITY_LC].includes(currentAsset.kind)) {
         const roleWrap = document.createElement('div');
         roleWrap.className = 'form-field';
         roleWrap.innerHTML = `<label>卡片定位（常规 / 机制 Boss）</label>`;
@@ -641,7 +718,7 @@ function renderMetadataSection() {
     descWrap.appendChild(descInp);
     section.appendChild(descWrap);
 
-    if (currentAsset.kind === ASSET_KINDS.SKILL_LOR || currentAsset.kind === ASSET_KINDS.SKILL_LC) {
+    if ([ASSET_KINDS.SKILL_LOR, ASSET_KINDS.SKILL_LC, ASSET_KINDS.KEY_PAGE_LOR, ASSET_KINDS.IDENTITY_LC].includes(currentAsset.kind)) {
         const rpWrap = document.createElement('div');
         rpWrap.className = 'form-field';
         rpWrap.style.marginTop = '8px';
@@ -809,7 +886,7 @@ function renderLorWorkspace(root) {
     kwRow.style.display = 'flex';
     kwRow.style.flexWrap = 'wrap';
     kwRow.style.gap = '10px';
-const LOR_VISIBLE_KEYWORDS = Object.freeze(['exhaust', 'singleton', 'fleeting']);
+const LOR_VISIBLE_KEYWORDS = Object.freeze(['equip', 'exhaust', 'singleton', 'fleeting']);
 const currentKeywords = new Set(Array.isArray(currentAsset.keywords) ? currentAsset.keywords : []);
 for (const kw of LOR_VISIBLE_KEYWORDS) {
         const lbl = document.createElement('label');
@@ -825,6 +902,11 @@ for (const kw of LOR_VISIBLE_KEYWORDS) {
             if (cb.checked) currentKeywords.add(kw);
             else currentKeywords.delete(kw);
             currentAsset.keywords = [...currentKeywords];
+            if (kw === 'equip') {
+                if (cb.checked) currentAsset.dice = [];
+                renderAll();
+                return;
+            }
             syncJsonOutput();
         });
         lbl.appendChild(cb);
@@ -850,16 +932,27 @@ for (const kw of LOR_VISIBLE_KEYWORDS) {
     root.appendChild(pageSec);
 
     // Dice list
+    const isEquipPage = currentKeywords.has('equip');
     const diceSec = document.createElement('div');
     diceSec.className = 'workspace-section';
     const diceHeader = document.createElement('div');
     diceHeader.className = 'workspace-section-header';
     diceHeader.innerHTML = `<span>骰子列表（进攻 / 防御 / 闪避 / 反击）</span>`;
+    const diceAtCap = (currentAsset.dice || []).length >= BLOCK_LIMITS.maxDicePerLorPage;
     const addDieBtn = document.createElement('button');
     addDieBtn.type = 'button';
     addDieBtn.className = 'btn btn-primary btn-xs';
-    addDieBtn.textContent = '+ 添加骰子';
+    addDieBtn.textContent = `+ 添加骰子 (${(currentAsset.dice || []).length}/${BLOCK_LIMITS.maxDicePerLorPage})`;
+    if (isEquipPage) {
+        addDieBtn.disabled = true;
+        addDieBtn.title = '装备书页不可添加战斗骰子';
+    } else if (diceAtCap) {
+        addDieBtn.disabled = true;
+        addDieBtn.title = `初始骰上限 ${BLOCK_LIMITS.maxDicePerLorPage} 颗（战斗内可通过积木追加至 8 颗）`;
+    }
     addDieBtn.addEventListener('click', () => {
+        if (currentKeywords.has('equip')) return;
+        if ((currentAsset.dice || []).length >= BLOCK_LIMITS.maxDicePerLorPage) return;
         currentAsset.dice.push({
             category: 'offense',
             dieType: 'slash',
@@ -872,6 +965,13 @@ for (const kw of LOR_VISIBLE_KEYWORDS) {
     });
     diceHeader.appendChild(addDieBtn);
     diceSec.appendChild(diceHeader);
+    if (isEquipPage) {
+        const equipNotice = document.createElement('div');
+        equipNotice.className = 'hint';
+        equipNotice.style.marginBottom = '8px';
+        equipNotice.textContent = '当前为「装备书页」：准备期施加效果后直接回卡池，不携带战斗骰子、不参与拼点。';
+        diceSec.appendChild(equipNotice);
+    }
 
     (currentAsset.dice || []).forEach((die, idx) => {
         const card = document.createElement('div');
@@ -999,10 +1099,10 @@ for (const kw of LOR_VISIBLE_KEYWORDS) {
 
         // Relevant hooks for this die type
         const hookKeys = die.dieType === 'evade'
-            ? ['onRoll', 'onEvadeSuccess', 'onClashDraw', 'onClashLose']
+            ? ['onClashStart', 'onRoll', 'onEvadeSuccess', 'onClashDraw', 'onClashLose']
             : die.dieType === 'block'
-                ? ['onRoll', 'onBlockSuccess', 'onClashWin', 'onClashDraw']
-                : ['onRoll', 'onClashWin', 'onClashDraw', 'onHit'];
+                ? ['onClashStart', 'onRoll', 'onBlockSuccess', 'onClashWin', 'onClashDraw', 'onClashLose']
+                : ['onClashStart', 'onRoll', 'onClashWin', 'onClashLose', 'onClashDraw', 'onHit'];
 
         for (const hKey of hookKeys) {
             const hBox = document.createElement('div');
@@ -1166,6 +1266,310 @@ function renderLcWorkspace(root) {
     root.appendChild(coinSec);
 }
 
+const RESISTANCE_OPTIONS = Object.freeze([
+    { value: 0.25, label: '0.25 (耐性极强)' },
+    { value: 0.5, label: '0.5 (耐性)' },
+    { value: 0.75, label: '0.75 (偏耐性)' },
+    { value: 1, label: '1.0 (一般)' },
+    { value: 1.5, label: '1.5 (脆弱)' },
+    { value: 2, label: '2.0 (致命)' },
+]);
+
+function renderResistanceSection(titleText, mapObj, onUpdate) {
+    const sec = document.createElement('div');
+    sec.className = 'subcard';
+    sec.innerHTML = `<div class="subcard-header"><span>${titleText}</span></div>`;
+    const grid = document.createElement('div');
+    grid.className = 'form-grid';
+    for (const [k, label] of [['slash', '斩击抗性'], ['pierce', '穿刺抗性'], ['blunt', '打击抗性']]) {
+        const wrap = document.createElement('div');
+        wrap.className = 'form-field';
+        wrap.innerHTML = `<label>${label}</label>`;
+        const sel = document.createElement('select');
+        const currentVal = Number(mapObj?.[k] ?? 1);
+        for (const optDef of RESISTANCE_OPTIONS) {
+            const opt = document.createElement('option');
+            opt.value = String(optDef.value);
+            opt.textContent = optDef.label;
+            if (Math.abs(currentVal - optDef.value) < 0.001) opt.selected = true;
+            sel.appendChild(opt);
+        }
+        sel.addEventListener('change', () => {
+            mapObj[k] = Number(sel.value);
+            onUpdate();
+        });
+        wrap.appendChild(sel);
+        grid.appendChild(wrap);
+    }
+    sec.appendChild(grid);
+    return sec;
+}
+
+function availableLorSkillsCatalog() {
+    const map = new Map();
+    for (const item of [...BUILTIN_CODEX_PRESETS, ...(lbState.collection || []), ...(lbState.persona?.assets || [])]) {
+        if (item?.kind === ASSET_KINDS.SKILL_LOR && !map.has(item.id)) map.set(item.id, item);
+    }
+    return [...map.values()];
+}
+
+function availableLcSkillsCatalog() {
+    const map = new Map();
+    for (const item of [...BUILTIN_CODEX_PRESETS, ...(lbState.collection || []), ...(lbState.persona?.assets || [])]) {
+        if (item?.kind === ASSET_KINDS.SKILL_LC && !map.has(item.id)) map.set(item.id, item);
+    }
+    return [...map.values()];
+}
+
+function renderKeyPageLorWorkspace(root) {
+    root.appendChild(renderMetadataSection());
+
+    const statSec = document.createElement('div');
+    statSec.className = 'workspace-section';
+    statSec.innerHTML = `<div class="workspace-section-header"><span>LoR 核心书页属性 &amp; 抗性</span></div>`;
+    const grid = document.createElement('div');
+    grid.className = 'form-grid';
+    for (const [key, label, fallback, min, max] of [
+        ['level', '角色等级', 10, 1, 9999],
+        ['maxHp', '体力上限', 80, 1, 99999],
+        ['maxStagger', '混乱抗性上限', 40, 1, 99999],
+        ['maxLight', '光芒上限 (0~9)', 3, 0, 9],
+        ['passiveCostLimit', '被动归属点数上限', 8, 0, 999],
+    ]) {
+        const wrap = document.createElement('div');
+        wrap.className = 'form-field';
+        wrap.innerHTML = `<label>${label}</label>`;
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = String(min);
+        inp.max = String(max);
+        inp.value = currentAsset[key] ?? fallback;
+        inp.addEventListener('input', () => {
+            currentAsset[key] = Math.trunc(Number(inp.value) || 0);
+            syncJsonOutput();
+        });
+        wrap.appendChild(inp);
+        grid.appendChild(wrap);
+    }
+    statSec.appendChild(grid);
+
+    currentAsset.hpResistances = currentAsset.hpResistances || { slash: 1, pierce: 1, blunt: 1 };
+    currentAsset.staggerResistances = currentAsset.staggerResistances || { slash: 1, pierce: 1, blunt: 1 };
+    const resWrap = document.createElement('div');
+    resWrap.style.marginTop = '10px';
+    resWrap.appendChild(renderResistanceSection('体力抗性', currentAsset.hpResistances, syncJsonOutput));
+    resWrap.appendChild(renderResistanceSection('混乱抗性', currentAsset.staggerResistances, syncJsonOutput));
+    statSec.appendChild(resWrap);
+    root.appendChild(statSec);
+
+    // Speed Dice
+    const speedSec = document.createElement('div');
+    speedSec.className = 'workspace-section';
+    const speedHead = document.createElement('div');
+    speedHead.className = 'workspace-section-header';
+    speedHead.innerHTML = `<span>速度骰子 (1~6 颗)</span>`;
+    const addSpeedBtn = document.createElement('button');
+    addSpeedBtn.type = 'button';
+    addSpeedBtn.className = 'btn btn-primary btn-xs';
+    addSpeedBtn.textContent = '+ 添加速度骰';
+    addSpeedBtn.disabled = (currentAsset.speedDice || []).length >= 6;
+    addSpeedBtn.addEventListener('click', () => {
+        currentAsset.speedDice = currentAsset.speedDice || [];
+        if (currentAsset.speedDice.length >= 6) return;
+        currentAsset.speedDice.push({ min: 2, max: 6 });
+        renderAll();
+    });
+    speedHead.appendChild(addSpeedBtn);
+    speedSec.appendChild(speedHead);
+    (currentAsset.speedDice || []).forEach((sd, idx) => {
+        const row = document.createElement('div');
+        row.className = 'subcard';
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.gap = '8px';
+        row.innerHTML = `<span style="font-weight:700;">速度骰 #${idx + 1}</span>`;
+        const minInp = document.createElement('input');
+        minInp.type = 'number';
+        minInp.min = '1';
+        minInp.value = sd.min ?? 2;
+        minInp.style.width = '72px';
+        minInp.addEventListener('input', () => { sd.min = Math.max(1, Math.trunc(Number(minInp.value) || 1)); syncJsonOutput(); });
+        const maxInp = document.createElement('input');
+        maxInp.type = 'number';
+        maxInp.min = '1';
+        maxInp.value = sd.max ?? 6;
+        maxInp.style.width = '72px';
+        maxInp.addEventListener('input', () => { sd.max = Math.max(sd.min || 1, Math.trunc(Number(maxInp.value) || 1)); syncJsonOutput(); });
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-xs btn-danger';
+        delBtn.textContent = '删除';
+        delBtn.disabled = (currentAsset.speedDice || []).length <= 1;
+        delBtn.addEventListener('click', () => {
+            if (currentAsset.speedDice.length <= 1) return;
+            currentAsset.speedDice.splice(idx, 1);
+            renderAll();
+        });
+        row.append(document.createTextNode('下限'), minInp, document.createTextNode('上限'), maxInp, delBtn);
+        speedSec.appendChild(row);
+    });
+    root.appendChild(speedSec);
+
+    // Deck page IDs
+    const deckSec = document.createElement('div');
+    deckSec.className = 'workspace-section';
+    const deckIds = currentAsset.deckPageIds = Array.isArray(currentAsset.deckPageIds) ? currentAsset.deckPageIds : [];
+    deckSec.innerHTML = `<div class="workspace-section-header"><span>预配卡组书页 ID (${deckIds.length}/9)</span></div>`;
+    const pickerRow = document.createElement('div');
+    pickerRow.style.display = 'flex';
+    pickerRow.style.gap = '6px';
+    pickerRow.style.flexWrap = 'wrap';
+    const sel = document.createElement('select');
+    for (const sk of availableLorSkillsCatalog()) {
+        const opt = document.createElement('option');
+        opt.value = sk.id;
+        opt.textContent = `${sk.name} (${sk.id})`;
+        sel.appendChild(opt);
+    }
+    const customIdInp = document.createElement('input');
+    customIdInp.type = 'text';
+    customIdInp.placeholder = '或输入自定义书页 ID';
+    const addPageBtn = document.createElement('button');
+    addPageBtn.type = 'button';
+    addPageBtn.className = 'btn btn-primary btn-xs';
+    addPageBtn.textContent = '+ 塞入卡组';
+    addPageBtn.disabled = deckIds.length >= 9;
+    addPageBtn.addEventListener('click', () => {
+        const nextId = (customIdInp.value || sel.value || '').trim();
+        if (!nextId || deckIds.length >= 9) return;
+        deckIds.push(nextId);
+        customIdInp.value = '';
+        renderAll();
+    });
+    pickerRow.append(sel, customIdInp, addPageBtn);
+    deckSec.appendChild(pickerRow);
+
+    const chips = document.createElement('div');
+    chips.style.display = 'flex';
+    chips.style.flexWrap = 'wrap';
+    chips.style.gap = '6px';
+    chips.style.marginTop = '8px';
+    deckIds.forEach((id, idx) => {
+        const chip = document.createElement('span');
+        chip.className = 'tag-chip';
+        chip.textContent = `#${idx + 1} ${id}`;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'btn btn-xs btn-danger';
+        rm.textContent = '×';
+        rm.addEventListener('click', () => {
+            deckIds.splice(idx, 1);
+            renderAll();
+        });
+        chip.appendChild(rm);
+        chips.appendChild(chip);
+    });
+    deckSec.appendChild(chips);
+    root.appendChild(deckSec);
+}
+
+function renderIdentityLcWorkspace(root) {
+    root.appendChild(renderMetadataSection());
+
+    const statSec = document.createElement('div');
+    statSec.className = 'workspace-section';
+    statSec.innerHTML = `<div class="workspace-section-header"><span>LC 人格基础面板 &amp; 抗性</span></div>`;
+    const grid = document.createElement('div');
+    grid.className = 'form-grid';
+    for (const [key, label, fallback, min, max] of [
+        ['level', '人格等级', 15, 1, 9999],
+        ['maxHp', '体力上限', 150, 1, 99999],
+        ['speedMin', '最低速度', 3, 1, 999],
+        ['speedMax', '最高速度', 6, 1, 999],
+        ['defenseLevelOffset', '防御等级修正', 0, -999, 999],
+    ]) {
+        const wrap = document.createElement('div');
+        wrap.className = 'form-field';
+        wrap.innerHTML = `<label>${label}</label>`;
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = String(min);
+        inp.max = String(max);
+        inp.value = currentAsset[key] ?? fallback;
+        inp.addEventListener('input', () => {
+            currentAsset[key] = Math.trunc(Number(inp.value) || 0);
+            syncJsonOutput();
+        });
+        wrap.appendChild(inp);
+        grid.appendChild(wrap);
+    }
+
+    const thWrap = document.createElement('div');
+    thWrap.className = 'form-field';
+    thWrap.innerHTML = `<label>混乱阈值 (降序小数, 逗号分隔)</label>`;
+    const thInp = document.createElement('input');
+    thInp.type = 'text';
+    thInp.value = Array.isArray(currentAsset.staggerThresholds) ? currentAsset.staggerThresholds.join(', ') : '0.7, 0.4';
+    thInp.addEventListener('input', () => {
+        const vals = thInp.value.split(/[,，\s]+/).map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0 && n < 1);
+        if (vals.length) currentAsset.staggerThresholds = vals;
+        syncJsonOutput();
+    });
+    thWrap.appendChild(thInp);
+    grid.appendChild(thWrap);
+    statSec.appendChild(grid);
+
+    currentAsset.hpResistances = currentAsset.hpResistances || { slash: 1, pierce: 1, blunt: 1 };
+    const resWrap = document.createElement('div');
+    resWrap.style.marginTop = '10px';
+    resWrap.appendChild(renderResistanceSection('体力抗性', currentAsset.hpResistances, syncJsonOutput));
+    statSec.appendChild(resWrap);
+    root.appendChild(statSec);
+
+    // Skill Slots
+    const slotSec = document.createElement('div');
+    slotSec.className = 'workspace-section';
+    slotSec.innerHTML = `<div class="workspace-section-header"><span>LC 人格技能槽位绑定</span></div>`;
+    const slots = currentAsset.skillSlots = currentAsset.skillSlots || { skill1Id: '', skill2Id: '', skill3Id: '', defenseSkillId: '' };
+    const catalog = availableLcSkillsCatalog();
+    const listId = 'lc_skill_catalog_datalist';
+    const datalist = document.createElement('datalist');
+    datalist.id = listId;
+    for (const sk of catalog) {
+        const opt = document.createElement('option');
+        opt.value = sk.id;
+        opt.label = sk.name;
+        datalist.appendChild(opt);
+    }
+    slotSec.appendChild(datalist);
+
+    const slotGrid = document.createElement('div');
+    slotGrid.className = 'form-grid';
+    for (const [k, label] of [
+        ['skill1Id', '一技能 ID'],
+        ['skill2Id', '二技能 ID'],
+        ['skill3Id', '三技能 ID'],
+        ['defenseSkillId', '守备技能 ID'],
+    ]) {
+        const wrap = document.createElement('div');
+        wrap.className = 'form-field';
+        wrap.innerHTML = `<label>${label}</label>`;
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.setAttribute('list', listId);
+        inp.value = slots[k] || '';
+        inp.placeholder = '输入或点选 LC 技能 ID';
+        inp.addEventListener('input', () => {
+            slots[k] = inp.value.trim();
+            syncJsonOutput();
+        });
+        wrap.appendChild(inp);
+        slotGrid.appendChild(wrap);
+    }
+    slotSec.appendChild(slotGrid);
+    root.appendChild(slotSec);
+}
+
 function renderWorkspace() {
     const root = document.getElementById('designer_workspace');
     const title = document.getElementById('designer_workspace_title');
@@ -1182,9 +1586,15 @@ function renderWorkspace() {
     } else if (currentAsset.kind === ASSET_KINDS.SKILL_LOR) {
         if (title) title.textContent = 'LoR 战斗书页工作区（多骰子 + 进攻/防御/闪避/反击）';
         renderLorWorkspace(root);
-    } else {
+    } else if (currentAsset.kind === ASSET_KINDS.SKILL_LC) {
         if (title) title.textContent = 'LC 技能卡工作区（基础/硬币威力 + 硬币列表）';
         renderLcWorkspace(root);
+    } else if (currentAsset.kind === ASSET_KINDS.KEY_PAGE_LOR) {
+        if (title) title.textContent = 'LoR 核心书页工作区（面板 / 速度骰 / 抗性 / 牌组）';
+        renderKeyPageLorWorkspace(root);
+    } else {
+        if (title) title.textContent = 'LC 人格工作区（面板 / 混乱阈值 / 技能槽位）';
+        renderIdentityLcWorkspace(root);
     }
 }
 
@@ -1216,7 +1626,7 @@ function refreshSandboxHookOptions() {
                 }
             }
         });
-    } else {
+    } else if (currentAsset.kind === ASSET_KINDS.SKILL_LC) {
         options.push(
             { value: 'skill:onBeforeAttack', label: '攻击前 (onBeforeAttack)' },
             { value: 'skill:onUse', label: '使用时 (onUse)' },
@@ -1230,6 +1640,8 @@ function refreshSandboxHookOptions() {
                 }
             }
         });
+    } else {
+        options.push({ value: '', label: '当前为装备/人格模板（无需单钩子沙盒）' });
     }
 
     for (const item of options) {
@@ -1358,6 +1770,7 @@ function syncPowerBudget() {
     const costEl = document.getElementById('budget_suggested_cost');
     const applyBtn = document.getElementById('budget_apply_cost_btn');
     const effCostEl = document.getElementById('budget_effective_cost');
+    const tierFloorEl = document.getElementById('budget_tier_floor');
     const squadNoticeEl = document.getElementById('budget_squad_notice');
     const warnEl = document.getElementById('budget_warning');
     const breakEl = document.getElementById('budget_breakdown');
@@ -1402,6 +1815,14 @@ function syncPowerBudget() {
         applyBtn.dataset.suggestedCost = String(evalRes.suggestedCost);
     }
 
+    if (tierFloorEl) {
+        if (evalRes.tierFloor) {
+            tierFloorEl.style.display = 'block';
+            tierFloorEl.textContent = `🛡️ 机制威胁保底：${evalRes.tierFloor.tierLabel}（仅抬高威胁分级，不抬高推荐光芒费）`;
+        } else {
+            tierFloorEl.style.display = 'none';
+        }
+    }
     if (effCostEl) {
         if (currentAsset.kind === ASSET_KINDS.SKILL_LOR && String(currentAsset.costModifierExpr || '').trim()) {
             const sb = readSandboxEnv();
@@ -1473,11 +1894,109 @@ function syncStaticChromeTexts() {
     if (applyBtn) applyBtn.textContent = isEnglish() ? 'Apply Suggested' : '采纳推荐费';
 }
 
+const lbState = {
+    bridge: null,
+    status: null,
+    activeScope: 'collection',
+    collection: [],
+    persona: null,
+    character: null,
+};
+
+function getClashCandidatesForCurrentAsset() {
+    if (currentAsset.kind !== ASSET_KINDS.SKILL_LOR && currentAsset.kind !== ASSET_KINDS.SKILL_LC) return [];
+    const targetKind = currentAsset.kind;
+    const byId = new Map();
+    for (const item of [
+        ...BUILTIN_CODEX_PRESETS,
+        ...(lbState.collection || []),
+        ...(lbState.persona?.assets || []),
+        ...(lbState.character?.assets || []),
+    ]) {
+        if (item?.kind === targetKind && !byId.has(item.id)) byId.set(item.id, item);
+    }
+    return [...byId.values()];
+}
+
+function refreshClashOpponentSelect() {
+    const sec = document.getElementById('designer_clash_section');
+    const sel = document.getElementById('designer_clash_opponent');
+    if (!sec || !sel) return;
+    const isSkill = currentAsset.kind === ASSET_KINDS.SKILL_LOR || currentAsset.kind === ASSET_KINDS.SKILL_LC;
+    sec.style.display = isSkill ? '' : 'none';
+    if (!isSkill) return;
+
+    const prev = sel.value;
+    const candidates = getClashCandidatesForCurrentAsset();
+    sel.innerHTML = '';
+    for (const item of candidates) {
+        const opt = document.createElement('option');
+        opt.value = item.id;
+        opt.textContent = `${item.name} (${item.id})`;
+        if (item.id === prev) opt.selected = true;
+        sel.appendChild(opt);
+    }
+}
+
+function runClashPreview() {
+    const outEl = document.getElementById('designer_clash_result');
+    const oppId = document.getElementById('designer_clash_opponent')?.value || '';
+    const seed = (document.getElementById('designer_clash_seed')?.value || 'workshop-clash-1').trim() || 'workshop-clash-1';
+    if (!outEl) return;
+    try {
+        const ownSkill = validateCodexAsset(currentAsset);
+        const oppSkill = getClashCandidatesForCurrentAsset().find(item => item.id === oppId);
+        if (!oppSkill) {
+            outEl.textContent = '当前体系没有可用的对手技能。';
+            return;
+        }
+        const sb = readSandboxEnv();
+        const rng = new SeededRandom(seed);
+        if (ownSkill.kind === ASSET_KINDS.SKILL_LOR) {
+            const attacker = {
+                id: 'demo_self', name: '我方', hp: 60, maxHp: 60, stagger: 35, maxStagger: 35,
+                resource: sb.selfActor.resource, maxResource: 10, attackLevel: 20, defenseLevel: 20,
+                statuses: sb.selfActor.statuses || {}, handCount: sb.selfActor.handCount, deckCount: 9,
+                isSingleton: sb.selfActor.isSingleton,
+            };
+            const defender = {
+                id: 'demo_target', name: '对手', hp: sb.targetActor.hp, maxHp: sb.targetActor.maxHp,
+                stagger: sb.targetActor.stagger, maxStagger: sb.targetActor.maxStagger,
+                resource: 3, maxResource: 4, attackLevel: 20, defenseLevel: 20,
+                statuses: {},
+            };
+            const res = resolveLorAction({ round: 1, attacker, attackerSkill: ownSkill, defender, defenderSkill: oppSkill, rng });
+            outEl.textContent = `${res.reportText}\n\n结算后：我方 HP ${res.attacker.hp}/${res.attacker.maxHp} 混乱 ${res.attacker.stagger}/${res.attacker.maxStagger} | 对手 HP ${res.defender.hp}/${res.defender.maxHp} 混乱 ${res.defender.stagger}/${res.defender.maxStagger}`;
+        } else if (ownSkill.kind === ASSET_KINDS.SKILL_LC) {
+            const attacker = {
+                id: 'demo_self', name: '我方', hp: 150, maxHp: 150, attackLevel: 25, defenseLevel: 25,
+                sanity: 0, statuses: [],
+            };
+            const defender = {
+                id: 'demo_target', name: '对手', hp: Math.max(80, sb.targetActor.hp), maxHp: Math.max(80, sb.targetActor.maxHp),
+                attackLevel: 25, defenseLevel: 25, sanity: 0, statuses: [],
+            };
+            const res = resolveLcAction({ round: 1, attacker, attackerSkill: ownSkill, defender, defenderSkill: oppSkill, rng });
+            outEl.textContent = `${res.reportText}\n\n结算后：我方 HP ${res.attacker.hp}/${res.attacker.maxHp} 理智 ${res.attacker.sanity} | 对手 HP ${res.defender.hp}/${res.defender.maxHp} 理智 ${res.defender.sanity}`;
+        }
+    } catch (error) {
+        outEl.textContent = `对拼执行失败：${error?.message || error}`;
+    }
+}
+
+function defaultPathForAsset(asset) {
+    if (asset.kind === ASSET_KINDS.EFFECT) return 'execute';
+    if (asset.kind === ASSET_KINDS.SKILL_LOR) return 'dice.0.hooks.onRoll';
+    if (asset.kind === ASSET_KINDS.SKILL_LC) return 'coins.0.onHit';
+    return '';
+}
+
 function renderAll() {
     syncStaticChromeTexts();
     renderPalette();
     renderWorkspace();
     refreshSandboxHookOptions();
+    refreshClashOpponentSelect();
     syncJsonOutput();
 }
 
@@ -1517,11 +2036,7 @@ function initDesigner() {
             const found = BUILTIN_CODEX_PRESETS.find(p => p.id === presetSel.value);
             if (!found) return;
             currentAsset = clone(found);
-            activeListPath = found.kind === ASSET_KINDS.EFFECT
-                ? 'execute'
-                : found.kind === ASSET_KINDS.SKILL_LOR
-                    ? 'dice.0.hooks.onRoll'
-                    : 'coins.0.onHit';
+            activeListPath = defaultPathForAsset(currentAsset);
             renderAll();
             presetSel.value = '';
         });
@@ -1532,11 +2047,7 @@ function initDesigner() {
             const kind = btn.dataset.kind;
             if (currentAsset.kind === kind) return;
             currentAsset = createBlankAsset(kind);
-            activeListPath = kind === ASSET_KINDS.EFFECT
-                ? 'execute'
-                : kind === ASSET_KINDS.SKILL_LOR
-                    ? 'dice.0.hooks.onRoll'
-                    : 'coins.0.onHit';
+            activeListPath = defaultPathForAsset(currentAsset);
             renderAll();
         });
     });
@@ -1584,22 +2095,76 @@ function initDesigner() {
         URL.revokeObjectURL(url);
     });
 
-    document.getElementById('designer_import_btn')?.addEventListener('click', () => {
+    async function handleSmartJsonImport() {
         const out = document.getElementById('designer_json_output');
         const banner = document.getElementById('designer_status_banner');
+        const target = document.getElementById('lb_import_target')?.value || 'collection';
+        const syncRp = Boolean(document.getElementById('lb_sync_rp_summary')?.checked);
         if (!out) return;
         try {
-            const parsed = JSON.parse(out.value);
-            currentAsset = validateCodexAsset(parsed);
-            renderAll();
+            const parsed = parseExternalImportPayload(out.value);
+            if (!parsed.assets.length) {
+                throw new Error(parsed.warnings[0] || parsed.skipped[0]?.reason || '未解析出有效资产。');
+            }
+            if (parsed.assets.length === 1 && parsed.format !== 'moon_skill_library') {
+                currentAsset = clone(parsed.assets[0]);
+                activeListPath = defaultPathForAsset(currentAsset);
+                renderAll();
+                if (banner) {
+                    banner.className = 'status-banner ok';
+                    const isConverted = parsed.format === 'moon_skill_single';
+                    banner.textContent = isConverted
+                        ? `✅ 已转换外部技能并载入画布：${currentAsset.name}`
+                        : 'JSON 导入成功，画布已还原。';
+                }
+                return;
+            }
+            const bridge = lbState.bridge || await getLorebookBridge();
+            const res = await importExternalAssetsToBridge(bridge, parsed.assets, {
+                target,
+                syncRpSummary: syncRp,
+            });
+            await refreshLorebookView();
             if (banner) {
-                banner.className = 'status-banner ok';
-                banner.textContent = 'JSON 导入成功，画布已还原。';
+                banner.className = res.failed.length > 0 ? 'status-banner err' : 'status-banner ok';
+                banner.textContent = `✅ 外部批量导入完成（${parsed.format}）：成功 ${res.imported.length}/${res.total}，失败 ${res.failed.length}，跳过 ${parsed.skipped.length}`;
             }
         } catch (error) {
             if (banner) {
                 banner.className = 'status-banner err';
                 banner.textContent = `导入失败：${error?.message || error}`;
+            }
+        }
+    }
+
+    document.getElementById('designer_import_btn')?.addEventListener('click', () => {
+        void handleSmartJsonImport();
+    });
+    document.getElementById('lb_import_external_btn')?.addEventListener('click', () => {
+        void handleSmartJsonImport();
+    });
+    document.getElementById('lb_pull_card_skills_btn')?.addEventListener('click', async () => {
+        const out = document.getElementById('designer_json_output');
+        const banner = document.getElementById('designer_status_banner');
+        try {
+            const bridge = lbState.bridge || await getLorebookBridge();
+            const res = await bridge.readExternalSkillLibraries?.();
+            if (!res?.available || !res.payload) {
+                if (banner) {
+                    banner.className = 'status-banner err';
+                    banner.textContent = '未在当前 SillyTavern 标签页检测到可用的角色卡技能库（可将 JSON 粘贴至下方文本框后点击导入）。';
+                }
+                return;
+            }
+            if (out) out.value = JSON.stringify(res.payload, null, 2);
+            if (banner) {
+                banner.className = 'status-banner ok';
+                banner.textContent = `🔗 已拉取外部技能库（${res.source}），请确认导入目标后点击「📥 解析/导入外部 JSON」。`;
+            }
+        } catch (error) {
+            if (banner) {
+                banner.className = 'status-banner err';
+                banner.textContent = `读取当前卡技能库失败：${error?.message || error}`;
             }
         }
     });
@@ -1619,7 +2184,171 @@ function initDesigner() {
         syncPowerBudget();
     });
 
+    document.getElementById('designer_clash_run_btn')?.addEventListener('click', runClashPreview);
+
+    async function refreshLorebookView() {
+        const badge = document.getElementById('lb_conn_badge');
+        const infoEl = document.getElementById('lb_scope_info');
+        const listEl = document.getElementById('lb_asset_list');
+        if (!badge || !infoEl || !listEl) return;
+        try {
+            const bridge = lbState.bridge = await getLorebookBridge();
+            const [status, collection, persona, character] = await Promise.all([
+                bridge.getHostStatus(),
+                bridge.listCollection(),
+                bridge.readCombatLoadout({ scope: 'persona' }),
+                bridge.readCombatLoadout({ scope: 'character' }),
+            ]);
+            lbState.status = status;
+            lbState.collection = collection || [];
+            lbState.persona = persona;
+            lbState.character = character;
+
+            badge.textContent = status.connected
+                ? `🟢 已连接 SillyTavern | {{user}}=${status.persona.name} | {{char}}=${status.character.hasCharacter ? status.character.name : '未选择'}`
+                : '🟡 本地浏览器独立存储模式（未连接 SillyTavern 标签页时使用）';
+
+            document.querySelectorAll('#lb_scope_tabs [data-lb-scope]').forEach(btn => {
+                btn.classList.toggle('active', btn.dataset.lbScope === lbState.activeScope);
+            });
+
+            let items = [];
+            if (lbState.activeScope === 'collection') {
+                infoEl.textContent = `总藏书库：${status.collectionBookName}（共 ${lbState.collection.length} 项，不绑人设不占提示词）`;
+                items = lbState.collection;
+            } else if (lbState.activeScope === 'persona') {
+                const bookLabel = persona?.bookName || `${status.persona.name}-TC-Combat（保存时自动建书）`;
+                infoEl.textContent = `{{user}} 目标书：${bookLabel} · 策略=${tr(`lorebook.strategy.${persona?.strategy || status.persona.strategy}`, status.persona.strategy)}（共 ${persona?.assets?.length || 0} 项）`;
+                items = persona?.assets || [];
+            } else {
+                const bookLabel = character?.bookName || `${status.character.name}-TC-Combat（保存时自动建书）`;
+                infoEl.textContent = status.character.hasCharacter
+                    ? `{{char}} 目标书：${bookLabel} · 策略=${tr(`lorebook.strategy.${character?.strategy || status.character.strategy}`, status.character.strategy)}（共 ${character?.assets?.length || 0} 项）`
+                    : '当前酒馆尚未选中角色卡，请打开一个角色聊天。';
+                items = character?.assets || [];
+            }
+
+            listEl.innerHTML = '';
+            if (!items.length) {
+                const empty = document.createElement('div');
+                empty.className = 'hint';
+                empty.textContent = '当前世界书暂无战斗资产，可点击上方按钮写入。';
+                listEl.appendChild(empty);
+            } else {
+                for (const item of items) {
+                    const card = document.createElement('div');
+                    card.className = 'lb-asset-item';
+                    const head = document.createElement('div');
+                    head.className = 'lb-asset-item-head';
+                    head.innerHTML = `<span>[${escapeHtml(item.kind)}] ${escapeHtml(item.name)}</span><span class="hint">${escapeHtml(item.id)}</span>`;
+                    const actions = document.createElement('div');
+                    actions.className = 'lb-asset-item-actions';
+
+                    const loadBtn = document.createElement('button');
+                    loadBtn.type = 'button';
+                    loadBtn.className = 'btn btn-xs';
+                    loadBtn.textContent = '载入编辑';
+                    loadBtn.addEventListener('click', () => {
+                        const clean = validateCodexAsset(item);
+                        currentAsset = clone(clean);
+                        activeListPath = defaultPathForAsset(currentAsset);
+                        renderAll();
+                    });
+                    actions.appendChild(loadBtn);
+
+                    if (lbState.activeScope === 'collection') {
+                        const eqUser = document.createElement('button');
+                        eqUser.type = 'button';
+                        eqUser.className = 'btn btn-xs btn-primary';
+                        eqUser.textContent = '装备 {{user}}';
+                        eqUser.addEventListener('click', async () => {
+                            const syncRp = Boolean(document.getElementById('lb_sync_rp_summary')?.checked);
+                            await bridge.equipAssetsFromCollection({ assetIds: [item.id], scope: 'persona', syncRpSummary: syncRp });
+                            await refreshLorebookView();
+                        });
+                        actions.appendChild(eqUser);
+
+                        const eqChar = document.createElement('button');
+                        eqChar.type = 'button';
+                        eqChar.className = 'btn btn-xs';
+                        eqChar.textContent = '装备 {{char}}';
+                        eqChar.addEventListener('click', async () => {
+                            const syncRp = Boolean(document.getElementById('lb_sync_rp_summary')?.checked);
+                            await bridge.equipAssetsFromCollection({ assetIds: [item.id], scope: 'character', syncRpSummary: syncRp });
+                            await refreshLorebookView();
+                        });
+                        actions.appendChild(eqChar);
+                    }
+
+                    const delBtn = document.createElement('button');
+                    delBtn.type = 'button';
+                    delBtn.className = 'btn btn-xs btn-danger';
+                    delBtn.textContent = lbState.activeScope === 'collection' ? '从总库删除' : '卸下';
+                    delBtn.addEventListener('click', async () => {
+                        const syncRp = Boolean(document.getElementById('lb_sync_rp_summary')?.checked);
+                        if (lbState.activeScope === 'collection') await bridge.removeFromCollection(item.id);
+                        else await bridge.removeAssetFromScope({ scope: lbState.activeScope, assetId: item.id, syncRpSummary: syncRp });
+                        await refreshLorebookView();
+                    });
+                    actions.appendChild(delBtn);
+
+                    card.append(head, actions);
+                    listEl.appendChild(card);
+                }
+            }
+            refreshClashOpponentSelect();
+        } catch (error) {
+            badge.textContent = `世界书刷新失败：${error?.message || error}`;
+        }
+    }
+
+    async function saveCurrentToLorebook(mode) {
+        if (!guardOutskirtsExile()) return;
+        const banner = document.getElementById('designer_status_banner');
+        try {
+            const validated = validateCodexAsset(currentAsset);
+            const bridge = lbState.bridge || await getLorebookBridge();
+            const syncRp = Boolean(document.getElementById('lb_sync_rp_summary')?.checked);
+            if (mode === 'collection') {
+                await bridge.saveToCollection(validated);
+                if (banner) {
+                    banner.className = 'status-banner ok';
+                    banner.textContent = `✅ 已存入已收集总库 (${bridge.collectionBookName || 'TheCity-Player-Codex'})：${validated.name}`;
+                }
+            } else {
+                const res = await bridge.saveAssetToScope({
+                    scope: mode,
+                    asset: validated,
+                    syncRpSummary: syncRp,
+                    alsoCollect: mode === 'persona',
+                });
+                if (banner) {
+                    banner.className = 'status-banner ok';
+                    banner.textContent = `✅ 已写入《${res.bookName}》[UID:${res.uid}] (${res.strategy})${res.collected ? ' 并同步收入总库' : ''}`;
+                }
+            }
+            await refreshLorebookView();
+        } catch (error) {
+            if (banner) {
+                banner.className = 'status-banner err';
+                banner.textContent = `写入世界书失败：${error?.message || error}`;
+            }
+        }
+    }
+
+    document.getElementById('lb_refresh_btn')?.addEventListener('click', () => void refreshLorebookView());
+    document.getElementById('lb_save_collection_btn')?.addEventListener('click', () => void saveCurrentToLorebook('collection'));
+    document.getElementById('lb_save_persona_btn')?.addEventListener('click', () => void saveCurrentToLorebook('persona'));
+    document.getElementById('lb_save_char_btn')?.addEventListener('click', () => void saveCurrentToLorebook('character'));
+    document.querySelectorAll('#lb_scope_tabs [data-lb-scope]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            lbState.activeScope = btn.dataset.lbScope || 'collection';
+            void refreshLorebookView();
+        });
+    });
+
     renderAll();
+    void refreshLorebookView();
 
     initDesignerTutorial({
         onLoadLorPreset: () => {

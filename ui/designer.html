@@ -14,6 +14,8 @@
                 <button type="button" class="designer-tab active" data-kind="effect">效果 / 状态 (Effect)</button>
                 <button type="button" class="designer-tab" data-kind="skill_lor">LoR 战斗书页</button>
                 <button type="button" class="designer-tab" data-kind="skill_lc">LC 技能卡</button>
+                <button type="button" class="designer-tab" data-kind="key_page_lor">LoR 核心书页</button>
+                <button type="button" class="designer-tab" data-kind="identity_lc">LC 人格</button>
             </div>
         </div>
         <div class="designer-actions">
@@ -69,6 +71,7 @@
                         <button type="button" class="btn btn-xs" id="budget_apply_cost_btn" style="display: none;">采纳推荐费</button>
                     </div>
                     <div id="budget_effective_cost" style="font-size: 11px; color: #9ab3f5; margin-bottom: 4px; display: none;"></div>
+                    <div id="budget_tier_floor" style="font-size: 11px; color: #c4b5fd; margin-bottom: 4px; display: none;"></div>
                     <div id="budget_squad_notice" style="font-size: 11px; color: #f5c97a; margin-bottom: 4px; display: none;"></div>
                     <div id="budget_warning" style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;"></div>
                     <div id="budget_breakdown" style="font-size: 11px; color: var(--text-muted); max-height: 76px; overflow-y: auto; line-height: 1.45;"></div>
@@ -125,6 +128,60 @@
                         点击「▶ 运行试跑」查看逐步结算轨迹。
                     </div>
                     <div class="sandbox-summary" id="designer_sandbox_summary" style="display: none;"></div>
+                </div>
+
+                <div class="workspace-section" id="designer_clash_section">
+                    <div class="workspace-section-header">
+                        <span>⚡ 实机双卡对拼试跑</span>
+                        <button type="button" class="btn btn-primary btn-xs" id="designer_clash_run_btn">⚔️ 对拼一轮</button>
+                    </div>
+                    <div class="form-grid">
+                        <div class="form-field">
+                            <label>对手书页 / 技能</label>
+                            <select id="designer_clash_opponent"></select>
+                        </div>
+                        <div class="form-field">
+                            <label>随机种子</label>
+                            <input type="text" id="designer_clash_seed" value="workshop-clash-1" />
+                        </div>
+                    </div>
+                    <div class="sandbox-trace clash-output" id="designer_clash_result" style="margin-top: 8px;">
+                        选择同体系对手卡并点击「⚔️ 对拼一轮」，直接查看真实引擎战报。
+                    </div>
+                </div>
+
+                <div class="workspace-section" id="designer_lorebook_section">
+                    <div class="workspace-section-header">
+                        <span>📚 世界书藏书库 &amp; 角色配装</span>
+                        <button type="button" class="btn btn-xs" id="lb_refresh_btn">🔄 刷新</button>
+                    </div>
+                    <div id="lb_conn_badge" class="hint" style="margin-bottom: 6px;">正在探测酒馆世界书连接…</div>
+                    <label style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-main); margin-bottom: 6px;">
+                        <input type="checkbox" id="lb_sync_rp_summary" />
+                        <span>写入随身书时同步纯文本 RP 摘要（槽位 9199）</span>
+                    </label>
+                    <div class="lb-actions-row">
+                        <button type="button" class="btn btn-xs" id="lb_save_collection_btn">📥 存入已收集库</button>
+                        <button type="button" class="btn btn-primary btn-xs" id="lb_save_persona_btn">⚔️ 存入并装备 {{user}}</button>
+                        <button type="button" class="btn btn-xs" id="lb_save_char_btn">🎭 存入 {{char}} 世界书</button>
+                    </div>
+                    <div class="lb-actions-row" style="margin-top: 6px; padding-top: 6px; border-top: 1px dashed rgba(255,255,255,0.12); flex-wrap: wrap;">
+                        <select id="lb_import_target" style="flex: 1; min-width: 140px; font-size: 11px;" title="批量导入目标世界书">
+                            <option value="collection">导入至：全局藏书库 (TheCity-Player-Codex)</option>
+                            <option value="persona">导入并装备：{{user}} 随身书 (9000..9198)</option>
+                            <option value="character">导入至：{{char}} 角色书 (9000..9198)</option>
+                            <option value="character_and_collection">同时导入：{{char}} + 全局藏书库</option>
+                        </select>
+                        <button type="button" class="btn btn-xs" id="lb_import_external_btn" title="解析下方 JSON（兼容月亮计划1.6技能库）并批量导入">📥 解析/导入外部 JSON</button>
+                        <button type="button" class="btn btn-xs" id="lb_pull_card_skills_btn" title="从当前运行的 SillyTavern 角色卡探测并拉取技能库 JSON">🔗 读取当前卡技能库</button>
+                    </div>
+                    <div class="lb-scope-tabs" id="lb_scope_tabs">
+                        <button type="button" class="btn btn-xs active" data-lb-scope="collection">已收集总库</button>
+                        <button type="button" class="btn btn-xs" data-lb-scope="persona">{{user}} 配装</button>
+                        <button type="button" class="btn btn-xs" data-lb-scope="character">{{char}} 配装</button>
+                    </div>
+                    <div id="lb_scope_info" class="hint" style="margin: 6px 0;"></div>
+                    <div id="lb_asset_list" class="lb-asset-list"></div>
                 </div>
 
                 <div class="workspace-section">

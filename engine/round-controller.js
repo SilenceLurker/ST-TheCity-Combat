@@ -6,7 +6,10 @@ import {
 } from './action-scheduler.js';
 import { COMBAT_MODES } from './combatant.js';
 import { resolveLcAction, parseLcSkill } from './modes/lc.js';
+import { parseStructuredLcSkill } from './lc-block-runtime.js';
 import { parseLorDice, resolveLorAction } from './modes/lor.js';
+import { drawLorPages, syncLorPiles } from './lor-deck.js';
+import { onSceneEndCounterCleanup } from './lor-mechanics.js';
 import { SeededRandom } from './random.js';
 import { verifyCombatRuleSnapshot } from './rules-profile.js';
 import {
@@ -127,6 +130,19 @@ export function resolveCombatRound(input) {
     });
     const prepared = preflightRound({ combatants, schedule, rulesProfile });
     const combatantById = new Map(combatants.map(combatant => [combatant.id, combatant]));
+    // A slotted page is unavailable for a second slot or an in-combat discard.
+    const reservations = new Map();
+    const played = new Set();
+    for (const slot of schedule.slots) {
+        const actor = combatantById.get(slot.actorId);
+        if (!actor.lorDeckRules) continue;
+        const index = actor.handPages.findIndex(page => page.id === slot.skillId);
+        if (index < 0) throw controllerError(COMBAT_ROUND_ERROR_CODES.UNKNOWN_SKILL,
+            `LoR page ${slot.skillId} is not available in ${actor.name}'s hand.`);
+        reservations.set(slot.slotId, actor.handPages.splice(index, 1)[0]);
+        (actor.lorReservedNames ??= []).push(reservations.get(slot.slotId).name || slot.skillId);
+        actor.handCount = actor.handPages.length;
+    }
 
     let schedulerState = createActionScheduleState(schedule, {
         capabilities: createInitialCapabilities(combatants, prepared.slotIdsByActor),
@@ -187,6 +203,8 @@ export function resolveCombatRound(input) {
 
         assertCombatNumericTree(resolution, 'Combat mode resolution');
         assertResolutionIdentity(resolution, attacker.id, defender.id);
+        played.add(actorSlot.slotId);
+        if (defenderSkill) played.add(targetSlot.slotId);
         combatantById.set(attacker.id, resolution.attacker);
         combatantById.set(defender.id, resolution.defender);
 
@@ -214,7 +232,23 @@ export function resolveCombatRound(input) {
         });
     }
 
-    const updatedCombatants = combatants.map(combatant => combatantById.get(combatant.id));
+    for (const [slotId, page] of reservations) {
+        const actor = combatantById.get(prepared.slotById.get(slotId).actorId);
+        if (!played.has(slotId)) {
+            if (actor.handPages.length < actor.lorDeckRules.insertLimit) actor.handPages.push(page);
+            else actor.deck.unshift(page);
+        } else if (page.keywords?.includes('equip')) actor.deck.push(page);
+        else if (!page.keywords?.includes('exhaust')) actor.discardPile.push(page);
+    }
+    const updatedCombatants = combatants.map(combatant => {
+        const actor = combatantById.get(combatant.id);
+        if (!actor.lorDeckRules) return actor;
+        delete actor.lorReservedNames;
+        syncLorPiles(actor);
+        // Prepare the selectable hand before the host asks for next scene's slots.
+        if (!isDefeated(actor)) drawLorPages(actor, actor.lorDeckRules.drawPerScene, rng);
+        return onSceneEndCounterCleanup(actor);
+    });
     const result = {
         format: COMBAT_ROUND_RESULT_FORMAT,
         schemaVersion: COMBAT_ROUND_RESULT_SCHEMA_VERSION,
@@ -422,6 +456,13 @@ function createSkillMap(combatant) {
 }
 
 function assertSkillSupported(combatant, skill, rulesProfile) {
+    if (combatant.mode === COMBAT_MODES.LOR && skill.kind === 'skill_lor' && Array.isArray(skill.dice)) {
+        return;
+    }
+    if (combatant.mode === COMBAT_MODES.LC && skill.kind === 'skill_lc' && Array.isArray(skill.coins)) {
+        parseStructuredLcSkill(skill);
+        return;
+    }
     const type = normalizeSkillType(skill.type);
     if (containsMarker(type, COUNTER_MARKERS)) {
         throw controllerError(
@@ -474,7 +515,7 @@ function assertSkillSupported(combatant, skill, rulesProfile) {
         return;
     }
     if (combatant.mode === COMBAT_MODES.LOR) {
-        parseLorDice(skill.formula);
+        if (skill.kind !== 'skill_lor' || !Array.isArray(skill.dice)) parseLorDice(skill.formula);
         return;
     }
     throw controllerError(
@@ -490,9 +531,10 @@ function assertCombatantFeaturesSupported(combatant) {
             `Combat mode ${String(combatant.mode)} is not supported by this round controller.`,
         );
     }
+    const structuredSystem = combatant.system === 'lor' || combatant.system === 'lc';
     if (hasMeaningfulValue(combatant.resistances)
-        || hasMeaningfulValue(combatant.hpResistances)
-        || hasMeaningfulValue(combatant.staggerResistances)
+        || (!structuredSystem && (hasMeaningfulValue(combatant.hpResistances)
+            || hasMeaningfulValue(combatant.staggerResistances)))
         || metadataContainsResistance(combatant.metadata)) {
         throw controllerError(
             COMBAT_ROUND_ERROR_CODES.LOR_RESISTANCE_UNSUPPORTED,

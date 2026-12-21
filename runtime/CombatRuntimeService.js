@@ -6,7 +6,9 @@
  */
 
 import { SeededRandom } from '../engine/random.js';
-import { combatantToTableRow } from '../engine/combatant.js';
+import { combatantToTableRow, COMBAT_MODES } from '../engine/combatant.js';
+import { startLorDeck } from '../engine/lor-deck.js';
+import { validateCodexAsset } from '../codex/block-schema.js';
 import { parseCombatProfiles } from '../engine/seed-parser.js';
 import { CombatReport } from '../engine/report.js';
 import { resolveLorAction } from '../engine/modes/lor.js';
@@ -128,10 +130,33 @@ export function createCombatRuntimeService({
         const rulesSnapshot = createCombatRuleSnapshot(
             options.rulesProfile ?? rulesStore.getActiveProfile(),
         );
+        const rng = new SeededRandom(seed);
+        if (options.lorDecks !== undefined) {
+            const configs = new Map(Object.entries(options.lorDecks));
+            combatants = combatants.map(actor => {
+                if (!configs.has(actor.id)) return actor;
+                if (actor.mode !== COMBAT_MODES.LOR) throw new TypeError('Only LoR actors can use lorDecks.');
+                const config = configs.get(actor.id);
+                configs.delete(actor.id);
+                const keyPage = config.keyPage ? validateCodexAsset(config.keyPage) : null;
+                if (keyPage && keyPage.kind !== 'key_page_lor') throw new TypeError('Expected a LoR key page.');
+                const pages = (config.pages ?? []).map(page => {
+                    const normalized = validateCodexAsset(page);
+                    if (normalized.kind !== 'skill_lor') throw new TypeError('Expected a LoR combat page.');
+                    return normalized;
+                });
+                return startLorDeck({ ...actor, skills: [...actor.skills, ...pages] }, {
+                    deckPageIds: config.deckPageIds ?? keyPage?.deckPageIds,
+                    passives: keyPage?.passives ?? actor.passives,
+                }, rng);
+            });
+            if (configs.size) throw new Error(`Unknown LoR deck actor: ${configs.keys().next().value}`);
+        }
         return {
             schemaVersion: 3,
             encounterId,
             seed,
+            ...(options.lorDecks !== undefined ? { rngCursor: rng.snapshot() } : {}),
             rulesSnapshot,
             rulesProfile: rulesSnapshot.profile,
             rulesHash: rulesSnapshot.profileHash,
@@ -179,6 +204,7 @@ export function createCombatRuntimeService({
             rulesSnapshot: encounter.rulesSnapshot,
             sourceKind,
         });
+        if (encounter.rngCursor) metadata.rngCursor = encounter.rngCursor;
         const workspace = await storage.createWorkspace(execution.chatScope, {
             ids,
             metadata,
@@ -213,6 +239,69 @@ export function createCombatRuntimeService({
             assertExecutionContext(execution);
             const encounter = createEncounterFromSeeds(String(seedText ?? ''), options);
             return createWorkspaceTransaction(encounter, 'legacy-text', execution);
+        });
+    }
+
+    function startEncounterFromLoadouts(combatantsInput, options = {}) {
+        const execution = captureExecutionContext();
+        return serializeLifecycle(async () => {
+            assertExecutionContext(execution);
+            const existing = await storage.readActiveWorkspace(execution.chatScope);
+            if (existing) {
+                const error = new Error(
+                    `当前聊天已有进行中的战斗 "${existing.metadata?.encounterId || ''}"；请先结束该战斗。`,
+                );
+                error.code = 'COMBAT_ACTIVE_ENCOUNTER_EXISTS';
+                throw error;
+            }
+            if (!Array.isArray(combatantsInput) || combatantsInput.length === 0) {
+                throw new TypeError('startEncounterFromLoadouts requires a non-empty combatants array.');
+            }
+            const cloned = combatantsInput.map(actor => JSON.parse(JSON.stringify(actor)));
+            const resolvedOptions = { ...options };
+            if (resolvedOptions.lorDecks === undefined) {
+                const lorDecks = {};
+                for (const actor of cloned) {
+                    if (actor?.mode !== COMBAT_MODES.LOR) continue;
+                    const lorPages = (actor.skills ?? []).filter(skill => skill?.kind === 'skill_lor');
+                    if (!lorPages.length) continue;
+                    const pilePages = [
+                        ...(actor.handPages ?? []),
+                        ...(actor.deck ?? []),
+                        ...(actor.discardPile ?? []),
+                    ].filter(page => lorPages.some(skill => skill.id === page?.id));
+                    let deckPageIds = pilePages.map(page => page.id);
+                    if (!deckPageIds.length) {
+                        const deckSize = Number(actor.lorDeckRules?.deckSize) || 9;
+                        const maxCopies = Number(actor.lorDeckRules?.copies) || 3;
+                        const nameCounts = new Map();
+                        const built = [];
+                        while (built.length < deckSize) {
+                            let addedThisPass = false;
+                            for (const page of lorPages) {
+                                if (built.length >= deckSize) break;
+                                const key = page.name || page.id;
+                                const used = nameCounts.get(key) || 0;
+                                if (used >= maxCopies) continue;
+                                nameCounts.set(key, used + 1);
+                                built.push(page.id);
+                                addedThisPass = true;
+                            }
+                            if (!addedThisPass) break;
+                        }
+                        deckPageIds = built;
+                    }
+                    if (deckPageIds.length) {
+                        lorDecks[actor.id] = { deckPageIds };
+                    }
+                }
+                if (Object.keys(lorDecks).length > 0) {
+                    resolvedOptions.lorDecks = lorDecks;
+                }
+            }
+            const parseOptions = normalizeCombatParseOptions(resolvedOptions);
+            const encounter = createEncounterFromCombatants(cloned, resolvedOptions, parseOptions);
+            return createWorkspaceTransaction(encounter, 'lorebook-loadout', execution);
         });
     }
 
@@ -388,6 +477,7 @@ export function createCombatRuntimeService({
         previewCombatTableSource,
         createEncounterFromSeeds,
         startEncounterFromSeeds,
+        startEncounterFromLoadouts,
         startEncounterFromTableSelection,
         restoreEncounter,
         resolveEncounterRound,

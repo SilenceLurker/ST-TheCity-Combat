@@ -6,7 +6,7 @@ import {
     safeCombatAdd,
     safeCombatSubtract,
 } from '../numeric-safety.js';
-import { createSeededRandomTransaction } from '../random.js';
+import { SeededRandom, createSeededRandomTransaction } from '../random.js';
 import { validateCodexAsset, BLOCK_LIMITS, MAX_APPENDED_PAGE_DICE } from '../../codex/block-schema.js';
 import { executeBlockList } from '../../codex/block-executor.js';
 import {
@@ -86,18 +86,19 @@ export function calculateLevelAdvantage(ownLevel, opposingLevel) {
  * The caller supplies a SeededRandom instance so every result can be replayed from its seed.
  */
 export function resolveLorAction({ round, attacker, attackerSkill, defender, defenderSkill = null, rng,
-    staggered, emotionState, diceBlocks } = {}) {
+    staggered, emotionState, diceBlocks, context: actionContext = {} } = {}) {
     if (!rng || typeof rng.int !== 'function') throw new Error('LoR resolution requires a deterministic random source.');
     if (!attacker || !defender) throw new Error('LoR resolution requires attacker and defender.');
     const rngTransaction = createSeededRandomTransaction(rng);
     const resolverRng = rngTransaction.rng;
     assertCombatNumericTree(
-        { round, attacker, attackerSkill, defender, defenderSkill, staggered, emotionState, diceBlocks },
+        { round, attacker, attackerSkill, defender, defenderSkill, staggered, emotionState, diceBlocks, actionContext },
         'LoR resolution input',
     );
 
     const attackDice = actionDice(attackerSkill, Array.isArray(diceBlocks) ? diceBlocks : diceBlocks?.attacker);
     const defenseDice = defenderSkill ? actionDice(defenderSkill, diceBlocks?.defender) : [];
+    const initialPageDice = JSON.parse(JSON.stringify({ attacker: attackDice, defender: defenseDice }));
     const actors = {
         attacker: prepareActor(attacker, typeof staggered === 'boolean' ? staggered : staggered?.attacker,
             emotionState?.attacker ?? (emotionState && 'level' in emotionState ? emotionState : undefined)),
@@ -108,6 +109,14 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
     let damageToDefender = 0;
     const pendingPower = { attacker: 0, defender: 0 };
     const destroyed = { attacker: 0, defender: 0 };
+    const deferredDestroyed = { attacker: 0, defender: 0 };
+    const currentDestroyed = { attacker: false, defender: false };
+    const currentCounters = { attacker: false, defender: false };
+    const pageClosed = { attacker: false, defender: false };
+    const destructionEvents = [];
+    const discardRequests = [];
+    const lastDiscarded = {};
+    let currentIndex = -1;
     const allPower = { attacker: 0, defender: 0 };
     const remainingPower = { attacker: 0, defender: 0 };
     const pageDamagePct = { attacker: 0, defender: 0 };
@@ -125,15 +134,21 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         const blocks = skillBlocks ?? dieSpec?.hooks?.[hookName];
         if (!blocks?.length) return { powerDelta: 0, extraRerolls: 0 };
         const other = side === 'attacker' ? 'defender' : 'attacker';
+        const injected = actionContext[side] ?? (side === 'attacker' && !actionContext.defender ? actionContext : {});
+        const skill = side === 'attacker' ? attackerSkill : defenderSkill;
         const context = { mode: 'skill', system: 'lor', self: toBlockActor(actors[side]),
-            target: toBlockActor(actors[other]), event: payload };
+            target: toBlockActor(actors[other]), event: { ...payload, ...(lastDiscarded[side] ? { lastDiscarded: lastDiscarded[side] } : {}) },
+            rng: resolverRng instanceof SeededRandom ? resolverRng : undefined,
+            context: { ...injected, currentPageName: skill?.name ?? injected.currentPageName, currentPageDice: initialPageDice[side] } };
         const executed = skillBlocks
             ? executeBlockList(skillBlocks, context)
             : runDieHookBlocks({ dieSpec, hookName, selfActor: context.self,
-                targetActor: context.target, eventPayload: payload });
+                targetActor: context.target, eventPayload: context.event, context: context.context, rng: context.rng });
         actors[side] = fromBlockActor(executed.state.self, actors[side], executed.trace, 'self');
         actors[other] = fromBlockActor(executed.state.target, actors[other], executed.trace, 'target');
         hookTrace.push({ side, hookName, ...payload, trace: executed.trace });
+        if (executed.state.event.lastDiscarded) lastDiscarded[side] = executed.state.event.lastDiscarded;
+        discardRequests.push(...executed.state.discardRequests.map(request => ({ side, ...request })));
         for (const entry of executed.trace) {
             if (entry.op !== 'dealHpDamage') continue;
             const recipient = (entry.resolvedWho ?? entry.who) === 'self' ? side : other;
@@ -142,7 +157,14 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         }
         const modifiers = executed.state.modifiers;
         pendingPower[side] = safeCombatAdd(pendingPower[side], modifiers.nextDiePowerDelta, 'LoR next die power');
-        destroyed[other] = safeCombatAdd(destroyed[other], modifiers.destroyTargetDiceCount ?? (modifiers.destroyTargetNextDie ? 1 : 0), 'LoR destroyed dice');
+        const nextDestroyed = currentIndex < 0 ? destroyed : deferredDestroyed;
+        nextDestroyed[other] = safeCombatAdd(nextDestroyed[other], modifiers.destroyTargetDiceCount ?? (modifiers.destroyTargetNextDie ? 1 : 0), 'LoR destroyed dice');
+        if (modifiers.destroyTargetCurrentDie) {
+            const protectedCounter = currentCounters[other] && actors[other].persistCounterDiceThisScene === true;
+            if (currentIndex >= 0 && !protectedCounter) currentDestroyed[other] = true;
+            destructionEvents.push({ type: 'current', source: side, target: other, index: currentIndex + 1,
+                applied: currentIndex >= 0 && !protectedCounter, protectedCounter });
+        }
         allPower[side] = safeCombatAdd(allPower[side], modifiers.allDicePowerDelta, 'LoR all dice power');
         remainingPower[side] = safeCombatAdd(remainingPower[side], modifiers.remainingDicePowerDelta, 'LoR remaining dice power');
         if (hookName !== 'onRoll') {
@@ -153,7 +175,7 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         if (counterDice[side].length + modifiers.addedCounterDice.length > BLOCK_LIMITS.maxLoopIterations) throw new RangeError('Too many standby counter dice.');
         for (const counter of modifiers.addedCounterDice) counterDice[side].push(...actionDice({}, [counter]));
         for (const appended of modifiers.appendedPageDice) {
-            if (appendedCounts[side] >= MAX_APPENDED_PAGE_DICE) {
+            if (appendedCounts[side] >= Math.max(0, MAX_APPENDED_PAGE_DICE - initialPageDice[side].length)) {
                 hookTrace[hookTrace.length - 1].trace.push({ op: 'appendPageDie', capped: true, text: '本行动单方追加骰子已达 8 颗上限' });
                 break;
             }
@@ -162,17 +184,31 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
             if (normalized.category === 'counter') {
                 if (counterDice[side].length >= BLOCK_LIMITS.maxLoopIterations) throw new RangeError('Too many standby counter dice.');
                 counterDice[side].push(normalized);
-            } else (side === 'attacker' ? attackDice : defenseDice).push(normalized);
+            } else if (!pageClosed[side]) (side === 'attacker' ? attackDice : defenseDice).push(normalized);
+        }
+        for (const who of modifiers.destroyRemainingDiceTargets) {
+            const recipient = who === 'self' ? side : other;
+            const queue = recipient === 'attacker' ? attackDice : defenseDice;
+            let count = 0;
+            for (let index = Math.max(0, currentIndex + 1); index < queue.length; index++) {
+                if (queue[index]) { queue[index] = null; count++; }
+            }
+            pageClosed[recipient] = true;
+            if (actors[recipient].persistCounterDiceThisScene !== true) counterDice[recipient].length = 0;
+            destructionEvents.push({ type: 'remaining', source: side, target: recipient, index: currentIndex + 1, count });
         }
         if (counterDice[side].length || actors[side].counterDice) actors[side].counterDice = counterDice[side];
         assertCombatNumericTree(executed, 'LoR hook result');
         return modifiers;
     }
     function prepareRoll(side, die, index, isCounter) {
-        if (!die || actors[side].staggered || actors[side].skipRemainingActions) return { skipped: true };
+        if (!die || currentDestroyed[side] || actors[side].staggered || actors[side].skipRemainingActions) return { skipped: true, destroyed: currentDestroyed[side] };
         if (destroyed[side] > 0) {
             destroyed[side]--;
-            if (!isCounter || actors[side].persistCounterDiceThisScene !== true) return { skipped: true, destroyed: true };
+            if (!isCounter || actors[side].persistCounterDiceThisScene !== true) {
+                destructionEvents.push({ type: 'next', target: side, index: index + 1, applied: true });
+                return { skipped: true, destroyed: true };
+            }
             hookTrace.push({ side, hookName: 'counterProtection', index: index + 1,
                 trace: [{ op: 'setCounterPersistence', text: `${actors[side].name} 的「古老规则」保护待机反击骰免于摧毁` }] });
         }
@@ -184,9 +220,9 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         const modifiers = hook(side, die, 'onRoll', { index: index + 1 });
         return { die, nextPower, remaining, bounds, modifiers };
     }
-    function finishRoll(side, prepared, index) {
-        if (prepared.skipped || actors[side].staggered || actors[side].skipRemainingActions) {
-            return { rolled: null, total: null, destroyed: prepared.destroyed };
+    function finishRoll(side, prepared, index, oneAttempt = undefined) {
+        if (prepared.skipped || currentDestroyed[side] || actors[side].staggered || actors[side].skipRemainingActions) {
+            return { rolled: null, total: null, destroyed: prepared.destroyed || currentDestroyed[side] };
         }
         const { die, nextPower, remaining, bounds, modifiers } = prepared;
         const min = Math.max(0, safeCombatAdd(die.min,
@@ -199,7 +235,7 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
             throw new RangeError('LoR hook rerolls exceed the per-die limit.');
         }
         let rolled;
-        for (let attempt = 0; attempt <= modifiers.extraRerolls; attempt++) {
+        for (let attempt = oneAttempt ?? 0; attempt <= (oneAttempt ?? modifiers.extraRerolls); attempt++) {
             const label = `LoR:R${round}:${side === 'attacker' ? 'A' : 'D'}:${index + 1}${attempt ? `:reroll${attempt}` : ''}`;
             rolled = resolverRng.int(min, max, label);
             actors[side].emotionState = recordDieRollEmotion(actors[side].emotionState, { rolled, min, max });
@@ -213,6 +249,36 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         return { rolled, min, max, isMax: min < max && rolled === max, isMin: min < max && rolled === min,
             damage: 0, staggerDamage: 0, total, power, advantage,
             damagePct: safeCombatAdd(pageDamagePct[side], modifiers.damagePctDelta ?? 0, 'LoR die damage percent') };
+    }
+    function settleClashHooks(attack, defense, attackDie, defenseDie, index) {
+        const { result, delta, opposed } = classifyClash(attack, defense);
+        let clashDamagePct = 0;
+        if (opposed) {
+            actors.attacker.emotionState = recordClashOutcomeEmotion(actors.attacker.emotionState,
+                result === 'Aw' ? 'win' : result === 'Bw' ? 'lose' : 'draw');
+            actors.defender.emotionState = recordClashOutcomeEmotion(actors.defender.emotionState,
+                result === 'Bw' ? 'win' : result === 'Aw' ? 'lose' : 'draw');
+            if (result === 'Draw') {
+                hook('attacker', attackDie, 'onClashDraw', dieEvent(attack, index));
+                hook('defender', defenseDie, 'onClashDraw', dieEvent(defense, index));
+            } else {
+                const side = result === 'Aw' ? 'attacker' : 'defender';
+                const other = side === 'attacker' ? 'defender' : 'attacker';
+                const winningDie = side === 'attacker' ? attackDie : defenseDie;
+                const losingDie = side === 'attacker' ? defenseDie : attackDie;
+                const lose = () => hook(other, losingDie, 'onClashLose',
+                    { ...dieEvent(side === 'attacker' ? defense : attack, index), delta });
+                const win = () => hook(side, winningDie, 'onClashWin',
+                    { ...dieEvent(side === 'attacker' ? attack : defense, index), delta }).damagePctDelta ?? 0;
+                // A losing die's current-destruction mechanic cancels damage
+                // before the invalidated winner can run its remaining effects.
+                if (containsCurrentDestruction(losingDie)) {
+                    lose();
+                    if (!currentDestroyed[side]) clashDamagePct = win();
+                } else { clashDamagePct = win(); lose(); }
+            }
+        }
+        return { result, delta, opposed, clashDamagePct };
     }
     const attackAdvantage = calculateLevelAdvantage(attacker.attackLevel, defender.defenseLevel);
     const defenseAdvantage = calculateLevelAdvantage(defender.defenseLevel, attacker.attackLevel);
@@ -232,11 +298,23 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
     let sequence = 1;
 
     for (let index = 0; index < Math.max(attackDice.length, defenseDice.length); index++) {
+        currentIndex = index;
+        for (const side of ['attacker', 'defender']) {
+            destroyed[side] = safeCombatAdd(destroyed[side], deferredDestroyed[side], 'LoR pending destruction');
+            deferredDestroyed[side] = 0;
+            currentDestroyed[side] = false;
+        }
         const attackCounter = !attackDice[index] && defenseDice[index] && counterDice.attacker.length > 0;
         const defenseCounter = !defenseDice[index] && attackDice[index] && counterDice.defender.length > 0;
         const attackDie = attackDice[index] ?? (attackCounter ? counterDice.attacker[0] : undefined);
         const defenseDie = defenseDice[index] ?? (defenseCounter ? counterDice.defender[0] : undefined);
-        const available = (side, die) => die && !actors[side].staggered && !actors[side].skipRemainingActions
+        currentCounters.attacker = Boolean(attackCounter);
+        currentCounters.defender = Boolean(defenseCounter);
+        if (attackDie && defenseDie) {
+            hook('attacker', attackDie, 'onClashStart', { index: index + 1, damage: 0, staggerDamage: 0, rolled: 0 });
+            hook('defender', defenseDie, 'onClashStart', { index: index + 1, damage: 0, staggerDamage: 0, rolled: 0 });
+        }
+        const available = (side, die) => die && !currentDestroyed[side] && !actors[side].staggered && !actors[side].skipRemainingActions
             && (destroyed[side] === 0 || (die === counterDice[side][0] && actors[side].persistCounterDiceThisScene === true));
         for (const [side, ownDie, other, otherDie, skill] of [
             ['attacker', attackDie, 'defender', defenseDie, attackerSkill],
@@ -249,7 +327,7 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         }
         const preparedAttack = prepareRoll('attacker', attackDie, index, attackCounter);
         const preparedDefense = prepareRoll('defender', defenseDie, index, defenseCounter);
-        const canRoll = (side, prepared) => !prepared.skipped && !actors[side].staggered && !actors[side].skipRemainingActions;
+        const canRoll = (side, prepared) => !prepared.skipped && !currentDestroyed[side] && !actors[side].staggered && !actors[side].skipRemainingActions;
         // onRoll may cancel the opposing action. Resolve one-sided page hooks
         // before drawing either raw die so bounds and power apply consistently.
         for (const [side, prepared, other, opposing, skill] of [
@@ -269,8 +347,20 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
                 }
             }
         }
-        const attack = finishRoll('attacker', preparedAttack, index);
-        const defense = finishRoll('defender', preparedDefense, index);
+        const preciseRerolls = (containsCurrentDestruction(attackDie) || containsCurrentDestruction(defenseDie))
+            && ((preparedAttack.modifiers?.extraRerolls ?? 0) > 0 || (preparedDefense.modifiers?.extraRerolls ?? 0) > 0);
+        let attack = finishRoll('attacker', preparedAttack, index, preciseRerolls ? 0 : undefined);
+        let defense = finishRoll('defender', preparedDefense, index, preciseRerolls ? 0 : undefined);
+        let resolvedClash = null;
+        if (preciseRerolls) {
+            const attempts = Math.max(preparedAttack.modifiers?.extraRerolls ?? 0, preparedDefense.modifiers?.extraRerolls ?? 0);
+            for (let attempt = 0; attempt <= attempts; attempt++) {
+                resolvedClash = settleClashHooks(attack, defense, attackDie, defenseDie, index);
+                if (currentDestroyed.attacker || currentDestroyed.defender || attempt === attempts) break;
+                if (attempt < (preparedAttack.modifiers?.extraRerolls ?? 0)) attack = finishRoll('attacker', preparedAttack, index, attempt + 1);
+                if (attempt < (preparedDefense.modifiers?.extraRerolls ?? 0)) defense = finishRoll('defender', preparedDefense, index, attempt + 1);
+            }
+        }
         const attackRoll = attack.rolled;
         const defenseRoll = defense.rolled;
         const attackTotal = attack.total;
@@ -283,48 +373,16 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
             continue;
         }
 
-        let result = 'Draw';
-        let delta = 0;
-        if (attackTotal !== null && defenseTotal === null) {
-            result = 'Aw';
-            delta = attackTotal;
-        } else if (attackTotal === null && defenseTotal !== null) {
-            result = 'Bw';
-            delta = defenseTotal;
-        } else if (attackTotal > defenseTotal) {
-            result = 'Aw';
-            delta = safeCombatSubtract(attackTotal, defenseTotal, 'LoR attack clash delta');
-        } else if (defenseTotal > attackTotal) {
-            result = 'Bw';
-            delta = safeCombatSubtract(defenseTotal, attackTotal, 'LoR defense clash delta');
-        }
-
-        const opposed = attackTotal !== null && defenseTotal !== null;
-        if (opposed) {
-            actors.attacker.emotionState = recordClashOutcomeEmotion(actors.attacker.emotionState,
-                result === 'Aw' ? 'win' : result === 'Bw' ? 'lose' : 'draw');
-            actors.defender.emotionState = recordClashOutcomeEmotion(actors.defender.emotionState,
-                result === 'Bw' ? 'win' : result === 'Aw' ? 'lose' : 'draw');
-        }
-        if (result === 'Draw' && opposed) {
-            hook('attacker', attackDie, 'onClashDraw', dieEvent(attack, index));
-            hook('defender', defenseDie, 'onClashDraw', dieEvent(defense, index));
-        }
+        const { result, delta, opposed, clashDamagePct } = resolvedClash
+            ?? settleClashHooks(attack, defense, attackDie, defenseDie, index);
         if (result !== 'Draw') {
             const side = result === 'Aw' ? 'attacker' : 'defender';
             const other = result === 'Aw' ? 'defender' : 'attacker';
             const die = result === 'Aw' ? attackDie : defenseDie;
-            const losingDie = result === 'Aw' ? defenseDie : attackDie;
             const rollResult = side === 'attacker' ? attack : defense;
-            const losingRoll = side === 'attacker' ? defense : attack;
             const payload = { ...dieEvent(rollResult, index), delta };
-            let clashDamagePct = 0;
-            if (opposed) {
-                clashDamagePct = hook(side, die, 'onClashWin', payload).damagePctDelta ?? 0;
-                hook(other, losingDie, 'onClashLose', { ...dieEvent(losingRoll, index), delta });
-            }
             const defensive = ['block', 'evade'].includes(die.dieType);
-            if (!actors[side].staggered && !actors[side].skipRemainingActions) {
+            if (!currentDestroyed[side] && !actors[side].staggered && !actors[side].skipRemainingActions) {
                 if (defensive) {
                     let staggerDamage = 0;
                     if (die.dieType === 'block' && typeof actors[other].stagger === 'number') {
@@ -360,6 +418,7 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         if (defenseCounter && (defense.destroyed || (opposed && result !== 'Bw'))) counterDice.defender.shift();
 
         const tags = clashTags(result, delta, attacker.name, defender.name);
+        if (currentDestroyed.attacker || currentDestroyed.defender) tags.push('当前骰子已破坏');
         report.addClash({
             sequence: sequence++,
             attacker: attacker.name,
@@ -370,7 +429,9 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
             tags,
             note: `${attackTotal ?? '—'} vs ${defenseTotal ?? '—'}`,
         });
-        clashes.push({ index: index + 1, attackRoll, defenseRoll, attackTotal, defenseTotal, result, delta });
+        clashes.push({ index: index + 1, attackRoll, defenseRoll, attackTotal, defenseTotal, result, delta,
+            attackDestroyed: Boolean(attack.destroyed || currentDestroyed.attacker),
+            defenseDestroyed: Boolean(defense.destroyed || currentDestroyed.defender) });
     }
 
     const attackerCritical = false;
@@ -416,6 +477,8 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
         defenderSkill: defenderSkill?.name ?? null,
         clashes,
         hookTrace,
+        destructionEvents,
+        discardRequests,
         damage: { toAttacker: damageToAttacker, toDefender: damageToDefender, reflection: reflectionDamage },
         flags: { attackerCritical, perfectBlock, unopposed: !defenderSkill },
         report,
@@ -428,7 +491,11 @@ export function resolveLorAction({ round, attacker, attackerSkill, defender, def
 
 function actionDice(skill, providedBlocks) {
     const blocks = providedBlocks ?? skill?.diceBlocks ?? skill?.dice;
-    if (blocks === undefined) return parseLorDice(skill?.formula);
+    if (blocks === undefined) {
+        const parsed = parseLorDice(skill?.formula);
+        if (parsed.length > BLOCK_LIMITS.maxDicePerLorPage) throw new RangeError(`LoR action cannot exceed ${BLOCK_LIMITS.maxDicePerLorPage} initial dice.`);
+        return parsed;
+    }
     if (Array.isArray(blocks) && !blocks.length && (skill?.onUse?.length || skill?.onCombatStart?.length)) return [];
     if (!Array.isArray(blocks) || !blocks.length) throw new TypeError('LoR diceBlocks must be a non-empty die array.');
     const normalized = validateCodexAsset({ kind: 'skill_lor', id: skill?.id || 'lor.action',
@@ -445,6 +512,24 @@ function actionDice(skill, providedBlocks) {
 function dieEvent(roll, index) {
     return { index: index + 1, rolled: roll.rolled, min: roll.min, max: roll.max,
         isMax: roll.isMax, isMin: roll.isMin, damage: 0, staggerDamage: 0 };
+}
+
+function classifyClash(attack, defense) {
+    const a = attack.total;
+    const b = defense.total;
+    if (a === null && b === null) return { result: 'Draw', delta: 0, opposed: false };
+    if (b === null) return { result: 'Aw', delta: a, opposed: false };
+    if (a === null) return { result: 'Bw', delta: b, opposed: false };
+    if (a > b) return { result: 'Aw', delta: safeCombatSubtract(a, b, 'LoR attack clash delta'), opposed: true };
+    if (b > a) return { result: 'Bw', delta: safeCombatSubtract(b, a, 'LoR defense clash delta'), opposed: true };
+    return { result: 'Draw', delta: 0, opposed: true };
+}
+
+function containsCurrentDestruction(die) {
+    function visit(node) {
+        return node && typeof node === 'object' && (node.op === 'destroyTargetCurrentDie' || Object.values(node).some(visit));
+    }
+    return ['onClashWin', 'onClashLose', 'onClashDraw'].some(name => visit(die?.hooks?.[name]));
 }
 
 function prepareActor(actor, staggered, emotionState) {
@@ -477,8 +562,9 @@ function fromBlockActor(actor, previous, trace, who) {
     const fieldsByOp = {
         dealHpDamage: ['hp', 'shield'], healHp: ['hp'], dealStaggerDamage: ['stagger'],
         healStagger: ['stagger'], modifySp: ['sp'], modifyResource: ['resource'],
-        addShield: ['shield'], drawCards: ['cardsDrawn', 'handCount', 'deckCount'],
-        discardCards: ['handCount', 'cardsDiscarded', 'discardCount'],
+        addShield: ['shield'], drawCards: ['cardsDrawn', 'handCount', 'deckCount', 'discardCount'],
+        addPageToHand: ['handCount'],
+        discardCards: ['handCount', 'cardsDiscarded', 'discardCount', 'deckCount'],
         consumeStatus: ['statuses'], scaleStatus: ['statuses'], triggerStatusNow: ['statuses'],
     };
     for (const entry of trace) {

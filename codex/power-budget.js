@@ -37,6 +37,7 @@ const HOOK_RELIABILITY_WEIGHTS = Object.freeze({
     onCombatStart: 1.0,
     onBeforeAttack: 1.0,
     onRoll: 0.95,
+    onClashStart: 1.0,
     onHit: 0.72,
     onClashWin: 0.72,
     onHeadsHit: 0.72,
@@ -51,6 +52,66 @@ const HOOK_RELIABILITY_WEIGHTS = Object.freeze({
 
 export const MAX_SELF_COST_DISCOUNT_RATIO = 0.35;
 
+function estimateDestructionCount(expression = '1') {
+    const source = String(expression);
+    if (!/\b(self|target|event|die|coin|status|statusCount)\b/.test(source)) {
+        try { return Math.max(0, Math.trunc(evaluateSafeExpression(expression))); } catch { /* use a conservative estimate */ }
+    }
+    return Math.max(0, Math.trunc(estimateNumericExpr(expression, 2)));
+}
+
+const floorRule = (id, tierId, reason, matches) => Object.freeze({ id, tierId, reasonKey: `budget.tier_floor_reasons.${id}`, reason, matches });
+// Scene-wide rule changes are identified by their mechanics, not the equip keyword.
+const changesSceneRules = node => node.op === 'setCounterPersistence' || node.persistCounterDiceThisScene === true;
+// Match the schema's default of 1 Light. Temporary discounts do not change a page's tier.
+const printedLorCost = asset => Math.max(0, Math.trunc(Number(asset.cost ?? 1)));
+export const MECHANIC_TIER_FLOORS = Object.freeze([
+    floorRule('free_scene_rule', 'impuritas_civitatis', '0 费书页改变整幕战斗规则',
+        (node, asset) => changesSceneRules(node) && asset?.kind === ASSET_KINDS.SKILL_LOR && printedLorCost(asset) === 0),
+    floorRule('remaining', 'impuritas_civitatis', 'destroyRemainingDice：破坏自身或对方书页全部剩余骰子', node => node.op === 'destroyRemainingDice'),
+    floorRule('next_three', 'impuritas_civitatis', 'destroyTargetNextDie：一次破坏至少 3 颗后续骰子', node => node.op === 'destroyTargetNextDie' && estimateDestructionCount(node.count) >= 3),
+    floorRule('current', 'star_of_the_city', 'destroyTargetCurrentDie：无效化当前拼点骰子', node => node.op === 'destroyTargetCurrentDie'),
+    floorRule('next', 'star_of_the_city', 'destroyTargetNextDie：破坏后续骰子', node => node.op === 'destroyTargetNextDie'),
+    floorRule('counter_persistence', 'star_of_the_city', 'setCounterPersistence：本幕改变反击骰消耗规则', changesSceneRules),
+    floorRule('mass', 'urban_nightmare', 'mass/all_enemies：群体攻击机制', node => ['mass_individual', 'mass_summation'].includes(node.range)
+        || (node.who === 'all_enemies' && ['dealHpDamage', 'dealStaggerDamage'].includes(node.op))
+        || (node.kind === 'skill_lc' && Number(node.attackWeight) > 1)),
+    floorRule('unbreakable', 'urban_nightmare', 'unbreakable：不可破坏硬币或骰子', node => node.coinKind === 'unbreakable' || node.unbreakable === true),
+    floorRule('scale_status', 'urban_nightmare', 'scaleStatus：状态比例缩放', node => node.op === 'scaleStatus'),
+    floorRule('append', 'urban_plague', 'appendPageDie/appendDiscardedPageDice：动态追加书页骰子', node => ['appendPageDie', 'appendDiscardedPageDice'].includes(node.op)),
+    floorRule('reuse', 'urban_plague', 'reuseCoin：硬币重投复用', node => node.op === 'reuseCoin'),
+    floorRule('trigger', 'urban_plague', 'triggerStatusNow：立即结算异常状态', node => node.op === 'triggerStatusNow'),
+    floorRule('power_immune', 'urban_plague', 'immuneToPower：免疫威力增减', node => node.immuneToPower === true),
+]);
+
+export function getMechanicTierFloor(asset) {
+    return inspectMechanics(asset).tierFloor;
+}
+
+function inspectMechanics(asset) {
+    const seen = new WeakSet();
+    const reasons = [];
+    let tierIndex = -1;
+    let hasSceneRule = false;
+    let usesSquadAllTarget = false;
+    function visit(node, path) {
+        if (!node || typeof node !== 'object' || seen.has(node)) return;
+        seen.add(node);
+        hasSceneRule ||= changesSceneRules(node);
+        usesSquadAllTarget ||= node.who === 'all_allies' || node.who === 'all_enemies';
+        for (const rule of MECHANIC_TIER_FLOORS) if (rule.matches(node, asset)) {
+            tierIndex = Math.max(tierIndex, CITY_TIERS.findIndex(tier => tier.id === rule.tierId));
+            const detail = node.op === 'destroyRemainingDice' ? `; who=${node.who ?? 'target'}`
+                : node.op === 'destroyTargetNextDie' ? `; count≈${estimateDestructionCount(node.count)}` : '';
+            reasons.push(`${rule.reason}（${path}${detail}）`);
+        }
+        for (const [key, child] of Object.entries(node)) visit(child, `${path}.${key}`);
+    }
+    visit(asset, 'asset');
+    const tierFloor = tierIndex < 0 ? null : { tierId: CITY_TIERS[tierIndex].id, tierLabel: CITY_TIERS[tierIndex].label, reasons };
+    return { tierFloor, hasSceneRule, usesSquadAllTarget };
+}
+
 function applyDiscountCap(positiveTotal, discountTotal, breakdown) {
     const maxAllowedDiscount = -positiveTotal * MAX_SELF_COST_DISCOUNT_RATIO;
     if (discountTotal < maxAllowedDiscount) {
@@ -60,7 +121,7 @@ function applyDiscountCap(positiveTotal, discountTotal, breakdown) {
     return positiveTotal + discountTotal;
 }
 
-function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.lor) {
+function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.lor, pricing = {}) {
     if (!Array.isArray(blocks) || blocks.length === 0) {
         return { points: 0, positive: 0, discount: 0, notes: [] };
     }
@@ -81,7 +142,9 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
             const cap = block.who === 'random_allies' ? caps.allies : caps.enemies;
             targetMultiplier = Math.min(cap, Math.max(1, Math.round(estimateNumericExpr(block.targetCount, 2))));
         }
-        const multiplier = parentMultiplier * targetMultiplier;
+        const fullDestruction = ['onClashLose', 'onRoll'].includes(pricing.hookName)
+            && ['destroyTargetNextDie', 'destroyTargetCurrentDie', 'destroyRemainingDice'].includes(block.op);
+        const multiplier = (fullDestruction ? pricing.fullMultiplier ?? 1 : parentMultiplier) * targetMultiplier;
         switch (block.op) {
             case 'dealHpDamage': {
                 const amt = Math.max(0, estimateNumericExpr(block.amount, 3));
@@ -131,11 +194,12 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                 }
                 break;
             }
+            case 'addPageToHand':
             case 'drawCards': {
                 const amt = Math.max(0, estimateNumericExpr(block.amount, 1));
                 const delta = amt * 5.0 * multiplier;
                 recordDelta(delta);
-                notes.push(`抽牌 ×${amt} (+${delta.toFixed(1)})`);
+                notes.push(`${block.op === 'addPageToHand' ? '置入手牌' : '抽牌'} ×${amt} (+${delta.toFixed(1)})`);
                 break;
             }
             case 'applyStatus': {
@@ -174,9 +238,24 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                 break;
             }
             case 'destroyTargetNextDie': {
-                const delta = 8.0 * Math.max(0, estimateNumericExpr(block.count, 1)) * multiplier;
+                const delta = 16.0 * Math.max(0, estimateDestructionCount(block.count)) * multiplier;
                 recordDelta(delta);
                 notes.push(`摧毁目标下颗骰子 (+${delta.toFixed(1)})`);
+                break;
+            }
+            case 'destroyTargetCurrentDie':
+            case 'destroyRemainingDice': {
+                const delta = (block.op === 'destroyTargetCurrentDie' ? 18 : block.who === 'self' ? 16 : 24) * multiplier;
+                recordDelta(delta);
+                notes.push(`${block.op} 破坏机制全额计分 (+${delta.toFixed(1)})`);
+                break;
+            }
+            case 'appendDiscardedPageDice': {
+                const count = String(block.maxDice ?? '').trim() === '' ? 8
+                    : Math.max(0, Math.min(8, estimateNumericExpr(block.maxDice, 8)));
+                const delta = count * 4 * multiplier;
+                recordDelta(delta);
+                notes.push(`吸收弃置书页骰子 (+${delta.toFixed(1)})`);
                 break;
             }
             case 'consumeStatus': {
@@ -216,7 +295,8 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                 break;
             }
             case 'setCounterPersistence': {
-                const delta = 14 * multiplier;
+                // A guaranteed scene of counter persistence is worth 2 Light on its own.
+                const delta = 28 * multiplier;
                 recordDelta(delta);
                 notes.push(`古老规则反击续航 (+${delta.toFixed(1)})`);
                 break;
@@ -238,8 +318,8 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                 break;
             }
             case 'if': {
-                const thenRes = scoreBlockList(block.body, multiplier * 0.75, caps);
-                const elseRes = scoreBlockList(block.elseBody, multiplier * 0.35, caps);
+                const thenRes = scoreBlockList(block.body, multiplier * 0.75, caps, pricing);
+                const elseRes = scoreBlockList(block.elseBody, multiplier * 0.35, caps, pricing);
                 positive += thenRes.positive + elseRes.positive;
                 discount += thenRes.discount + elseRes.discount;
                 notes.push(...thenRes.notes, ...elseRes.notes);
@@ -250,7 +330,8 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                     Math.max(1, Math.trunc(estimateNumericExpr(block.times, 2))),
                     BLOCK_LIMITS.maxLoopIterations,
                 );
-                const bodyRes = scoreBlockList(block.body, multiplier * times, caps);
+                const bodyRes = scoreBlockList(block.body, multiplier * times, caps,
+                    { ...pricing, fullMultiplier: (pricing.fullMultiplier ?? 1) * times });
                 positive += bodyRes.positive;
                 discount += bodyRes.discount;
                 notes.push(`定次循环 ×${times}`, ...bodyRes.notes);
@@ -262,7 +343,8 @@ function scoreBlockList(blocks, parentMultiplier = 1, caps = DEFAULT_SQUAD_CAPS.
                     BLOCK_LIMITS.maxLoopIterations,
                 );
                 const effLoops = Math.max(1, Math.round(cap * 0.6));
-                const bodyRes = scoreBlockList(block.body, multiplier * effLoops, caps);
+                const bodyRes = scoreBlockList(block.body, multiplier * effLoops, caps,
+                    { ...pricing, fullMultiplier: (pricing.fullMultiplier ?? 1) * effLoops });
                 positive += bodyRes.positive;
                 discount += bodyRes.discount;
                 notes.push(`条件循环(估 ${effLoops}/${cap} 次)`, ...bodyRes.notes);
@@ -354,6 +436,7 @@ export function evaluateAssetPowerBudget(asset) {
             breakdown: [],
             usesSquadAllTarget: false,
             squadScopeNotice: '',
+            tierFloor: null,
         };
     }
 
@@ -364,17 +447,18 @@ export function evaluateAssetPowerBudget(asset) {
         return Number.isFinite(number) ? Math.min(MAX_SQUAD_CAP, Math.max(1, Math.trunc(number))) : fallback;
     };
     const caps = { allies: clampCap(asset.allySquadCap, defaults.allies), enemies: clampCap(asset.enemySquadCap, defaults.enemies) };
-    const seen = new WeakSet();
-    function usesAllTarget(value) {
-        if (!value || typeof value !== 'object' || seen.has(value)) return false;
-        seen.add(value);
-        return ['all_allies', 'all_enemies'].includes(value.who) || Object.values(value).some(usesAllTarget);
-    }
-    const usesSquadAllTarget = usesAllTarget(asset);
-    const scope = { usesSquadAllTarget, squadScopeNotice: usesSquadAllTarget
+    const { tierFloor, hasSceneRule, usesSquadAllTarget } = inspectMechanics(asset);
+    const scope = { tierFloor, usesSquadAllTarget, squadScopeNotice: usesSquadAllTarget
         ? `限定局域个人战/小队战（上限 ${caps.allies}v${caps.enemies}，按 2/3 人数期望计费）` : '' };
     let score = 0;
     const breakdown = [];
+    function threatTier(finalScore) {
+        const numericTier = resolveCityTier(finalScore);
+        if (!tierFloor) return numericTier;
+        breakdown.push(...tierFloor.reasons.map(reason => `机制保底 ${tierFloor.tierLabel}：${reason}`));
+        const floor = CITY_TIERS.find(tier => tier.id === tierFloor.tierId);
+        return floor.minScore > numericTier.minScore ? floor : numericTier;
+    }
 
     if ([ASSET_KINDS.KEY_PAGE_LOR, ASSET_KINDS.IDENTITY_LC].includes(asset.kind)) {
         const equipment = validateCodexAsset(asset);
@@ -394,7 +478,7 @@ export function evaluateAssetPowerBudget(asset) {
         }
         const finalScore = Math.max(0, Math.round(score * 10) / 10);
         const exiledToOutskirts = checkOutskirtsExile(finalScore, isBossGimmick);
-        return { ...scope, score: finalScore, tier: resolveCityTier(finalScore), suggestedCost: 0, isBossGimmick,
+        return { ...scope, score: finalScore, tier: threatTier(finalScore), suggestedCost: 0, isBossGimmick,
             exiledToOutskirts, exileMessage: exiledToOutskirts ? OUTSKIRTS_EXILE_MESSAGE : '',
             costWarning: exiledToOutskirts ? OUTSKIRTS_EXILE_MESSAGE : isBossGimmick ? '变幻莫测（机制 Boss 装备专属）' : '', breakdown };
     }
@@ -445,7 +529,7 @@ export function evaluateAssetPowerBudget(asset) {
             const hooks = die?.hooks || {};
             for (const [hookKey, hookList] of Object.entries(hooks)) {
                 const weight = HOOK_RELIABILITY_WEIGHTS[hookKey] ?? 0.72;
-                const hRes = scoreBlockList(hookList, weight, caps);
+                const hRes = scoreBlockList(hookList, weight, caps, { hookName: hookKey, fullMultiplier: 1 });
                 positiveTotal += hRes.positive;
                 discountTotal += hRes.discount;
                 breakdown.push(...hRes.notes);
@@ -454,7 +538,7 @@ export function evaluateAssetPowerBudget(asset) {
 
         for (const key of ['onUse', 'onCombatStart', 'onDiscard', 'onOneSided']) {
             const weight = HOOK_RELIABILITY_WEIGHTS[key] ?? 1.0;
-            const hookScore = scoreBlockList(asset[key], weight, caps);
+            const hookScore = scoreBlockList(asset[key], weight, caps, { hookName: key, fullMultiplier: 1 });
             positiveTotal += hookScore.positive;
             discountTotal += hookScore.discount;
             breakdown.push(...hookScore.notes);
@@ -464,9 +548,9 @@ export function evaluateAssetPowerBudget(asset) {
         if (asset.keywords?.includes('exhaust')) { score *= 0.85; breakdown.push('佚亡折抵 ×0.85'); }
 
         const finalScore = Math.max(0, Math.round(score * 10) / 10);
-        const tier = resolveCityTier(finalScore);
+        const tier = threatTier(finalScore);
         const suggestedCost = isBossGimmick ? 0 : suggestedLorCostFromScore(finalScore);
-        const actualCost = Math.max(0, Math.trunc(Number(asset.cost ?? 0)));
+        const actualCost = printedLorCost(asset);
         const exiledToOutskirts = checkOutskirtsExile(finalScore, isBossGimmick);
 
         let costWarning = '';
@@ -476,6 +560,8 @@ export function evaluateAssetPowerBudget(asset) {
             costWarning = '变幻莫测（机制 Boss 专属 · 0 费免校验）';
         } else if (actualCost < suggestedCost) {
             costWarning = `当前费用 (${actualCost}) 低于推荐费用 (${suggestedCost})，常规玩家池建议提费或调整数值`;
+        } else if (hasSceneRule && actualCost < 2) {
+            costWarning = `低费警告：当前费用 (${actualCost}) 低于整幕规则变动书页的 2 费基准`;
         }
 
         return {
@@ -509,7 +595,7 @@ export function evaluateAssetPowerBudget(asset) {
 
             for (const key of ['onHit', 'onHeadsHit', 'onTailsHit']) {
                 const weight = HOOK_RELIABILITY_WEIGHTS[key] ?? 0.72;
-                const hRes = scoreBlockList(coin?.[key], weight, caps);
+                const hRes = scoreBlockList(coin?.[key], weight, caps, { hookName: key, fullMultiplier: 1 });
                 positiveTotal += hRes.positive;
                 discountTotal += hRes.discount;
                 breakdown.push(...hRes.notes);
@@ -523,7 +609,7 @@ export function evaluateAssetPowerBudget(asset) {
 
         for (const key of ['onUse', 'onClashWin', 'onClashLose', 'onBeforeAttack']) {
             const weight = HOOK_RELIABILITY_WEIGHTS[key] ?? 0.8;
-            const hRes = scoreBlockList(asset[key], weight, caps);
+            const hRes = scoreBlockList(asset[key], weight, caps, { hookName: key, fullMultiplier: 1 });
             positiveTotal += hRes.positive;
             discountTotal += hRes.discount;
             breakdown.push(...hRes.notes);
@@ -534,7 +620,7 @@ export function evaluateAssetPowerBudget(asset) {
         if (asset.keywords?.includes('exhaust')) { score *= 0.85; breakdown.push('一次性消耗折抵 ×0.85'); }
 
         const finalScore = Math.max(0, Math.round(score * 10) / 10);
-        const tier = resolveCityTier(finalScore);
+        const tier = threatTier(finalScore);
         const suggestedSlot = finalScore < 26 ? '1 技能' : finalScore < 48 ? '2 技能' : finalScore < 76 ? '3 技能' : 'E.G.O / Boss 级';
         const exiledToOutskirts = checkOutskirtsExile(finalScore, isBossGimmick);
 
@@ -569,7 +655,7 @@ export function evaluateAssetPowerBudget(asset) {
     return {
         ...scope,
         score: finalScore,
-        tier: resolveCityTier(finalScore),
+        tier: threatTier(finalScore),
         suggestedCost: 0,
         isBossGimmick: false,
         exiledToOutskirts: checkOutskirtsExile(finalScore, false),

@@ -118,7 +118,7 @@ test('discard requests update counts and a known discarded page can resolve its 
     assert.equal(used.state.self.handCount, 2);
     assert.equal(used.state.self.cardsDiscarded, 1);
     assert.equal(used.state.self.discardCount, 1);
-    assert.deepEqual(used.state.discardRequests, [{ who: 'self', actorName: '自身', amount: 1, strategy: 'lowest_cost' }]);
+    assert.deepEqual(used.state.discardRequests, [{ who: 'self', actorName: '自身', amount: 1, strategy: 'lowest_cost', destination: 'discard' }]);
     const discarded = run(page.onDiscard, used.state.self);
     assert.equal(discarded.state.self.resource, 3);
     assert.equal(discarded.state.self.handCount, 3);

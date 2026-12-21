@@ -9,7 +9,5 @@
   "generate_interceptor": "theCityCombat_generateInterceptor",
   "loading_order": 10050,
   "js": "index.js",
-  "styles": [
-    "assets/combat.css"
-  ]
+  "css": "assets/combat.css"
 }

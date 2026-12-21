@@ -17,9 +17,9 @@
 
 ## 古老规则与反击队列
 
-`setCounterPersistence` 严格只接受 `who: 'self' | 'target'`，设置角色 `persistCounterDiceThisScene = true`，并返回 `modifiers.counterPersistenceGranted`。该块基础预算为 +14。
+`setCounterPersistence` 严格只接受 `who: 'self' | 'target'`，设置角色 `persistCounterDiceThisScene = true`，并返回 `modifiers.counterPersistenceGranted`。该块基础预算为 +28，作为整幕规则变动，威胁等级至少为都市之星。
 
-内置 `lor.page.ancient_rules` 为 2 费机制书页，包含 RP 描写与默认 CC BY-NC-SA 授权；使用时赋予古老规则并加入一颗 6..10 待机反击骰。该组合当前推荐费用为 2。预设追加在既有预设之后，保持旧预设索引/首项选择习惯。
+内置 `lor.page.ancient_rules` 为 2 费回合装备卡（`equip`），包含 RP 描写与默认 CC BY-NC-SA 授权。使用时只改变本幕反击骰的消耗规则，反击骰需由其他来源提供。该预设的推荐费用为 2。
 
 待机反击骰在当前书页缺少对应普通骰时继续参与来袭骰的拼点：
 

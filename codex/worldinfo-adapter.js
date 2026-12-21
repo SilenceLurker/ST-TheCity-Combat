@@ -1,7 +1,31 @@
 import { validateCodexAsset } from './block-schema.js';
 
 export const WORLDINFO_ASSET_FORMAT = 'thecity.codex.asset';
+export const THECITY_UID_RANGE = Object.freeze({ start: 9000, end: 9199 });
+export const COLLECTION_UID_RANGE = Object.freeze({ start: 0, end: 99999 });
 const MARKER = /^\[TheCity:[^\]]+\](?:\s|$)/;
+const isSummary = entry => /^\[TheCity:rp_summary\](?:\s|$)/i.test(entry?.comment ?? '');
+
+function prose(value, max = 160) {
+    if (typeof value !== 'string') return '';
+    const text = value.replace(/`{3}[\s\S]*?`{3}/g, '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    if (/[{}`]|^\[.*\]$/.test(text)) return '';
+    return Array.from(text).slice(0, max).join('');
+}
+
+function summaryContent(owner, keyPage, identity, skills) {
+    const lines = [`${owner || '角色'}的战斗配置`];
+    function describe(label, item) {
+        const name = prose(item?.name, 64);
+        if (!name) return;
+        const detail = prose(item.rpDescription) || prose(item.description);
+        lines.push(`${label}《${name}》${detail ? '，' + detail : ''}`);
+    }
+    describe('核心书页', keyPage);
+    describe('人格', identity);
+    for (const skill of skills) describe(skill?.kind === 'skill_lc' ? '技能' : '战斗书页', skill);
+    return lines.join('\n');
+}
 
 function assetError(code, message, cause) {
     return Object.assign(new Error(message, { cause }), { code });
@@ -20,7 +44,7 @@ export function serializeAssetToWorldInfoEntry(asset, existingUid = undefined) {
 }
 
 export function parseWorldInfoEntryToAsset(entry) {
-    if (!entry || typeof entry !== 'object') return null;
+    if (!entry || typeof entry !== 'object' || isSummary(entry)) return null;
     const marked = MARKER.test(String(entry.comment ?? ''));
     let envelope;
     try {
@@ -41,7 +65,11 @@ export function parseWorldInfoEntryToAsset(entry) {
 }
 
 /** Providers own host integration; no browser globals are read by this module. */
-export function createWorldInfoCodexAdapter({ loadWorldInfo, saveWorldInfo, listWorldNames } = {}) {
+export function createWorldInfoCodexAdapter({ loadWorldInfo, saveWorldInfo, listWorldNames, uidRange = THECITY_UID_RANGE } = {}) {
+    const { start, end } = uidRange ?? {};
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end) {
+        throw new RangeError('WorldInfo UID range must satisfy 0 <= start < end with safe integers.');
+    }
     const pending = new Map();
     function requireProvider(fn, name) {
         if (typeof fn !== 'function') {
@@ -81,6 +109,14 @@ export function createWorldInfoCodexAdapter({ loadWorldInfo, saveWorldInfo, list
         return next;
     }
     const adapter = {
+        uidRange: Object.freeze({ start, end }),
+        async hasBook(bookName) {
+            const name = normalizeBookName(bookName);
+            await pending.get(name);
+            if (typeof listWorldNames === 'function') return (await listWorldNames()).includes(name);
+            requireProvider(loadWorldInfo, 'loadWorldInfo');
+            return (await loadWorldInfo(name)) != null;
+        },
         async readAssetsFromBook(bookName) {
             bookName = normalizeBookName(bookName);
             await pending.get(bookName);
@@ -97,28 +133,64 @@ export function createWorldInfoCodexAdapter({ loadWorldInfo, saveWorldInfo, list
             }
             return { bookName, assets, errors };
         },
-        async upsertAssetToBook(bookName, asset) {
+        async upsertAssetToBook(bookName, asset, options = {}) {
             const validated = validateCodexAsset(asset);
+            const range = options?.uidRange ?? { start, end };
+            const rStart = range?.start;
+            const rEnd = range?.end;
+            if (!Number.isSafeInteger(rStart) || !Number.isSafeInteger(rEnd) || rStart < 0 || rStart >= rEnd) {
+                throw new RangeError('WorldInfo UID range must satisfy 0 <= start < end with safe integers.');
+            }
+            const limit = options?.reserveSummarySlot === false ? rEnd + 1 : rEnd;
             return mutate(bookName, async (name, book) => {
                 const matches = matchingEntries(book, validated.id);
                 let key = matches[0]?.[0];
                 let uid = matches[0]?.[1]?.uid ?? key;
                 if (key === undefined) {
-                    const used = new Set(Object.keys(book.entries));
+                    const used = new Set(Object.keys(book.entries).map(Number));
                     for (const entry of Object.values(book.entries)) {
-                        if (entry?.uid !== undefined) used.add(String(entry.uid));
+                        if (entry?.uid != null) used.add(Number(entry.uid));
                     }
-                    uid = 0;
-                    while (used.has(String(uid))) uid++;
+                    uid = rStart;
+                    while (uid < limit && used.has(uid)) uid++;
+                    if (uid === limit) throw Object.assign(new RangeError(`No free asset UID in ${rStart}..${limit - 1}.`),
+                        { code: 'CODEX_WORLDINFO_UID_RANGE_EXHAUSTED' });
                     key = String(uid);
                 }
+                const previous = book.entries[key];
+                const entry = serializeAssetToWorldInfoEntry(validated, uid);
                 book.entries[key] = {
-                    ...book.entries[key],
-                    ...serializeAssetToWorldInfoEntry(validated, uid),
+                    ...previous, ...entry,
+                    key: previous && Object.hasOwn(previous, 'key') ? previous.key : entry.key,
+                    displayIndex: previous?.displayIndex ?? (Number.isSafeInteger(Number(uid)) ? Number(uid) : rStart),
                 };
                 for (const [duplicateKey] of matches.slice(1)) delete book.entries[duplicateKey];
                 await saveWorldInfo(name, book);
                 return { bookName: name, uid, asset: validated };
+            });
+        },
+        async syncRpSummaryEntry(bookName, { ownerName = '', keyPage = null, identity = null, skills = [], enabled = false } = {}) {
+            return mutate(bookName, async (name, book) => {
+                const entries = Object.entries(book.entries);
+                const summaries = entries.filter(([, entry]) => isSummary(entry));
+                if (enabled !== true && !summaries.length) return { removed: false, updated: false };
+                if (enabled === true && entries.some(([key, entry]) =>
+                    (Number(key) === end || Number(entry?.uid) === end) && !isSummary(entry))) {
+                    throw assetError('CODEX_WORLDINFO_SUMMARY_SLOT_OCCUPIED', `WorldInfo UID ${end} is already occupied.`);
+                }
+                const previous = book.entries[end];
+                for (const [key] of summaries) delete book.entries[key];
+                if (enabled === true) {
+                    const owner = prose(ownerName, 64);
+                    book.entries[end] = {
+                        ...previous, uid: end, displayIndex: end, disable: false, constant: false,
+                        key: [owner, '战斗书页摘要', '核心书页'].filter(Boolean),
+                        comment: `[TheCity:rp_summary] ${owner || '角色'} 战斗配置摘要`,
+                        content: summaryContent(owner, keyPage, identity, skills),
+                    };
+                }
+                await saveWorldInfo(name, book);
+                return { removed: enabled !== true, updated: enabled === true, uid: end };
             });
         },
         async removeAssetFromBook(bookName, assetId) {
@@ -142,6 +214,7 @@ export function createWorldInfoCodexAdapter({ loadWorldInfo, saveWorldInfo, list
                 // A damaged TheCity entry is still discoverable so it can be repaired.
                 const book = await load(normalizeBookName(name));
                 if (Object.values(book.entries).some(entry => {
+                    if (isSummary(entry)) return false;
                     try { return JSON.parse(entry?.content)?.format === WORLDINFO_ASSET_FORMAT; }
                     catch { return false; }
                 })) found.push(name);

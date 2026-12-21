@@ -57,7 +57,7 @@ test('actor blocks receive targetCount defaults and random factions except expli
         assert.deepEqual(counts[0], { key: 'targetCount', label: 'targetCount', type: 'expr', default: '2' });
         assert.equal(validateBlockList([{ op: spec.op }])[0].targetCount, '2');
         for (const who of ['random_allies', 'random_enemies']) {
-            if (spec.op === 'setCounterPersistence') {
+            if (['setCounterPersistence', 'destroyRemainingDice'].includes(spec.op)) {
                 assert.throws(() => validateBlockList([{ op: spec.op, who }]));
                 continue;
             }

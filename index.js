@@ -19,7 +19,9 @@ import {
 } from '/script.js';
 import { configureCombatRuntimeService, getCombatRuntimeService } from './runtime/instance.js';
 import { createRuleProfileStore } from './runtime/rule-profile-store.js';
+import { initStLorebookHost } from './runtime/st-lorebook-host.js';
 import { injectLatestCombatReport } from './runtime/prompt-injector.js';
+import { createExternalCombatBridge } from './runtime/external-bridge.js';
 import { STORAGE_MODES } from './storage/storage-adapter.js';
 import { bindCombatPanel, refreshCombatPanel } from './ui/combat-bindings.js';
 
@@ -104,7 +106,7 @@ async function mountCombatDrawerAndPanel(service) {
 
     if (designerBtn) {
         designerBtn.addEventListener('click', () => {
-            window.open(`${getExtensionBaseUrl()}ui/designer.html`, '_blank', 'noopener');
+            window.open(`${getExtensionBaseUrl()}ui/designer.html`, '_blank');
         });
     }
 
@@ -136,30 +138,64 @@ async function mountCombatDrawerAndPanel(service) {
     }
 
     let panelLoaded = false;
+    async function ensurePanelOpen({ mode } = {}) {
+        const drawer = document.getElementById('st_thecity_combat_drawer');
+        if (drawer) {
+            drawer.classList.add('openDrawer');
+            const content = drawer.querySelector('.inline-drawer-content');
+            if (content) content.style.display = 'block';
+        }
+        if (!panelLoaded) {
+            const response = await fetch(`${getExtensionBaseUrl()}ui/combat-panel.html`);
+            if (response.ok) {
+                panelHost.innerHTML = await response.text();
+                const panel = panelHost.querySelector('#amily2_combat_panel')
+                    || panelHost.querySelector('.am2-combat-shell');
+                if (panel) {
+                    panel.style.display = '';
+                    bindCombatPanel(panel);
+                    panel.querySelector('#amily2_back_to_main_from_combat')?.addEventListener('click', () => {
+                        panelHost.style.display = 'none';
+                    });
+                }
+                panelLoaded = true;
+            }
+        }
+        panelHost.style.display = '';
+        if (mode === 'lor' || mode === 'lc') {
+            const sysSelect = document.getElementById('amily2_combat_lb_system');
+            if (sysSelect) sysSelect.value = mode;
+        }
+        refreshCombatPanel();
+        return true;
+    }
+
     if (toggleBtn && panelHost) {
         toggleBtn.addEventListener('click', async () => {
             const isHidden = panelHost.style.display === 'none';
-            if (isHidden && !panelLoaded) {
-                const response = await fetch(`${getExtensionBaseUrl()}ui/combat-panel.html`);
-                if (response.ok) {
-                    panelHost.innerHTML = await response.text();
-                    const panel = panelHost.querySelector('#amily2_combat_panel');
-                    if (panel) {
-                        panel.style.display = '';
-                        bindCombatPanel(panel);
-                    }
-                    panelLoaded = true;
-                }
+            if (isHidden) {
+                await ensurePanelOpen();
+                return;
             }
-            panelHost.style.display = isHidden ? '' : 'none';
-            if (isHidden && panelLoaded) {
-                refreshCombatPanel();
-            }
+            panelHost.style.display = 'none';
         });
     }
+    return ensurePanelOpen;
+}
+
+function ensureCombatStylesheet() {
+    if (typeof document === 'undefined' || !document.head) return;
+    const styleId = 'st_thecity_combat_css';
+    if (document.getElementById(styleId)) return;
+    const link = document.createElement('link');
+    link.id = styleId;
+    link.rel = 'stylesheet';
+    link.href = `${getExtensionBaseUrl()}assets/combat.css`;
+    document.head.appendChild(link);
 }
 
 async function initExtension() {
+    ensureCombatStylesheet();
     const settings = ensureExtensionSettings();
     const ruleProfileStore = createRuleProfileStore({
         getSettings: () => ensureExtensionSettings(),
@@ -188,7 +224,22 @@ async function initExtension() {
         });
     };
 
-    await mountCombatDrawerAndPanel(service);
+    initStLorebookHost();
+    const ensurePanelOpen = await mountCombatDrawerAndPanel(service);
+
+    // Expose unified external combat bridge for decoupled character cards.
+    const externalBridge = createExternalCombatBridge({
+        service,
+        getLorebookHost: () => globalThis.__THECITY_COMBAT_HOST__ || null,
+        openPanel: typeof ensurePanelOpen === 'function' ? ensurePanelOpen : async () => false,
+        refreshPanel: () => refreshCombatPanel(),
+        dispatchEvent: (eventName, detail) => {
+            if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.CustomEvent === 'function') {
+                globalThis.dispatchEvent(new globalThis.CustomEvent(eventName, { detail }));
+            }
+        },
+    });
+    globalThis.TheCityCombat = externalBridge;
 
     if (eventSource?.on && event_types?.CHAT_CHANGED) {
         eventSource.on(event_types.CHAT_CHANGED, () => {

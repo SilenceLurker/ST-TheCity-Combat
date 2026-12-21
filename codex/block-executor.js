@@ -12,6 +12,7 @@
 import { BLOCK_LIMITS, MAX_APPENDED_PAGE_DICE, MAX_SQUAD_CAP, DEFAULT_SQUAD_CAPS, validateBlockList, validateCodexAsset } from './block-schema.js';
 export { MAX_APPENDED_PAGE_DICE } from './block-schema.js';
 import { applyStaggerDamage, getEffectiveResistanceMultiplier } from '../engine/stagger.js';
+import { drawLorPages, insertLorPages, syncLorPiles } from '../engine/lor-deck.js';
 import { assertCombatNumericTree } from '../engine/numeric-safety.js';
 import { SeededRandom, createSeededRandomTransaction } from '../engine/random.js';
 
@@ -334,12 +335,17 @@ export function executeBlockList(blocks, initialContext = {}) {
         event: { damage: 0, staggerDamage: 0, rolled: 0, ...deepClone(initialContext.event || {}) },
         die: deepClone(initialContext.die || {}),
         coin: deepClone(initialContext.coin || {}),
+        context: deepClone({ ...initialContext.context,
+            ...Object.fromEntries(['currentPageName', 'currentPageDice', 'discardedPageDice', 'handPages', 'hand'].filter(key => initialContext[key] !== undefined)
+                .map(key => [key, initialContext[key]])) }),
         modifiers: {
             powerDelta: 0,
             nextDiePowerDelta: 0,
             extraRerolls: 0,
             destroyTargetNextDie: false,
             destroyTargetDiceCount: 0,
+            destroyTargetCurrentDie: false,
+            destroyRemainingDiceTargets: [],
             minDelta: 0, maxDelta: 0,
             allDicePowerDelta: 0, remainingDicePowerDelta: 0,
             addedCounterDice: [],
@@ -354,7 +360,16 @@ export function executeBlockList(blocks, initialContext = {}) {
 
     const actorCopies = new Map();
     const actorsById = new Map();
+    const handOwner = mode === 'skill' ? state.self : state.target;
+    const suppliedHand = state.context.handPages ?? state.context.hand;
+    if (!handOwner.handPages && !handOwner.hand && Array.isArray(suppliedHand)) {
+        handOwner.handPages = deepClone(suppliedHand);
+    }
+    const unknownDeck = new WeakSet();
     function register(original, copy) {
+        if (original?.deckCount == null && !original?.deck && !original?.discardPile) unknownDeck.add(copy);
+        const hand = copy.handPages ?? copy.hand;
+        if (Array.isArray(hand)) copy.handCount = hand.length;
         if (original && typeof original === 'object') actorCopies.set(original, copy);
         if (original?.id !== undefined) actorsById.set(String(original.id), copy);
         return copy;
@@ -562,16 +577,31 @@ export function executeBlockList(blocks, initialContext = {}) {
             }
             case 'drawCards': {
                 const actor = actorOf(block.who);
-                const amount = Math.max(0, Math.trunc(evaluateSafeExpression(block.amount, state)));
-                actor.cardsDrawn += amount;
-                actor.handCount += amount;
-                actor.deckCount = Math.max(0, actor.deckCount - amount);
+                const requested = Math.max(0, Math.trunc(evaluateSafeExpression(block.amount, state)));
+                let amount = requested;
+                if (initialContext.system === 'lc') {
+                    actor.cardsDrawn += amount;
+                    actor.handCount += amount;
+                    actor.deckCount = Math.max(0, actor.deckCount - amount);
+                } else {
+                    amount = drawLorPages(actor, requested, rng, { unknownDeck: unknownDeck.has(actor) });
+                }
                 trace.push({
                     op: block.op,
                     who: block.who,
-                    amount,
+                    amount, requested,
                     text: `${actor.name} 抽取 ${amount} 张书页`,
                 });
+                break;
+            }
+            case 'addPageToHand': {
+                const actor = actorOf(block.who);
+                const requested = Math.max(0, Math.trunc(evaluateSafeExpression(block.amount, state)));
+                const catalog = actor.lorDeckRules ? actor.skills : state.context.pages ?? actor.skills;
+                const page = catalog?.find(item => item.id === block.pageId);
+                const amount = insertLorPages(actor, page, requested);
+                trace.push({ op: block.op, who: block.who, pageId: block.pageId, amount, requested,
+                    text: `${actor.name} 直接置入 ${amount} 张书页（${block.pageId}）` });
                 break;
             }
             case 'applyStatus': {
@@ -646,6 +676,7 @@ export function executeBlockList(blocks, initialContext = {}) {
                     const result = executeBlockList(effectBlocks, { mode: 'effect', system: effect.system,
                         self: status, target: actor, event: state.event, statusDefinitions: definitions,
                         rng, allySquadCap: effect.allySquadCap, enemySquadCap: effect.enemySquadCap,
+                        context: state.context,
                         [EXECUTION_BUDGET]: budget });
                     Object.assign(actor, result.state.target);
                     if (result.state.self.removed) delete actor.statuses[block.statusId];
@@ -670,13 +701,41 @@ export function executeBlockList(blocks, initialContext = {}) {
             case 'discardCards': {
                 const actor = actorOf(block.who);
                 const requested = Math.max(0, Math.trunc(evaluateSafeExpression(block.amount, state)));
-                const actual = Math.min(Math.max(0, actor.handCount), requested);
-                actor.handCount -= actual;
+                const handKey = Array.isArray(actor.handPages) ? 'handPages' : Array.isArray(actor.hand) ? 'hand' : null;
+                const hand = handKey ? actor[handKey] : null;
+                const pageName = state.context.currentPageName ?? state.context.currentPage?.name ?? state.event.pageName;
+                let selected = [];
+                if (hand) {
+                    let candidates = hand.map((page, index) => ({ page, index }));
+                    if (block.strategy === 'same_name') candidates = candidates.filter(({ page }) => typeof pageName === 'string' && page?.name === pageName);
+                    else if (block.strategy === 'lowest_cost' || block.strategy === 'highest_cost') {
+                        const sign = block.strategy === 'lowest_cost' ? 1 : -1;
+                        candidates.sort((a, b) => sign * ((Number(a.page?.cost) || 0) - (Number(b.page?.cost) || 0)) || a.index - b.index);
+                    }
+                    const count = Math.min(requested, candidates.length);
+                    selected = block.strategy === 'random' ? sample(candidates, count, 'discardCards') : candidates.slice(0, count);
+                }
+                const actual = hand ? selected.length : block.strategy === 'same_name' ? 0 : Math.min(Math.max(0, actor.handCount), requested);
+                if (hand) {
+                    const removed = new Set(selected.map(entry => entry.index));
+                    actor[handKey ?? 'handPages'] = hand.filter((_, index) => !removed.has(index));
+                    actor.handCount = hand.length - actual;
+                } else actor.handCount -= actual;
                 actor.cardsDiscarded += actual;
-                actor.discardCount += actual;
-                const request = { who: block.who, actorName: actor.name, amount: actual, strategy: block.strategy };
+                if (block.destination === 'deck_bottom') {
+                    actor.deckCount += actual;
+                    if (Array.isArray(actor.deck)) actor.deck.push(...selected.map(entry => deepClone(entry.page)));
+                } else {
+                    actor.discardCount += actual;
+                    if (Array.isArray(actor.discardPile)) actor.discardPile.push(...selected.map(entry => deepClone(entry.page)));
+                }
+                if (actor.lorDeckRules) syncLorPiles(actor);
+                const request = { who: block.who, actorName: actor.name, amount: actual, strategy: block.strategy, destination: block.destination };
                 state.discardRequests.push(request);
-                trace.push({ op: block.op, ...request, text: `${actor.name} 丢弃 ${actual} 张手牌（${block.strategy}）` });
+                state.event.lastDiscarded = { ...request, matched: actual > 0,
+                    ...(hand ? { dice: selected.flatMap(entry => Array.isArray(entry.page?.dice) ? deepClone(entry.page.dice) : []),
+                        pageIds: selected.map(entry => entry.page?.id ?? '') } : actual === 0 ? { dice: [] } : {}) };
+                trace.push({ op: block.op, ...request, text: `${actor.name} 移出 ${actual} 张手牌（${block.strategy} → ${block.destination}）` });
                 break;
             }
             case 'modifyDieBounds': {
@@ -719,17 +778,40 @@ export function executeBlockList(blocks, initialContext = {}) {
                 break;
             }
             case 'appendPageDie': {
-                if ((budget.appendedDice ?? 0) >= MAX_APPENDED_PAGE_DICE) {
-                    trace.push({ op: block.op, capped: true, text: '末尾追加骰子已达 8 颗上限' });
-                    break;
-                }
                 const min = Math.max(0, Math.trunc(evaluateSafeExpression(block.min, state)));
                 const max = Math.max(min, Math.trunc(evaluateSafeExpression(block.max, state)));
-                budget.appendedDice = (budget.appendedDice ?? 0) + 1;
                 const die = { category: block.category, dieType: block.dieType, min, max,
                     reusable: block.category === 'counter' || block.dieType === 'evade', hooks: {} };
-                state.modifiers.appendedPageDice.push(die);
-                trace.push({ op: block.op, die, text: `在书页末尾追加 ${block.category} 骰子 ${block.dieType} [${min}-${max}]` });
+                appendDie(die, block.op);
+                break;
+            }
+            case 'appendDiscardedPageDice': {
+                const last = state.event.lastDiscarded;
+                if (last?.amount === 0 || last?.matched === false) {
+                    trace.push({ op: block.op, count: 0, text: '未命中弃置书页，不追加骰子' });
+                    break;
+                }
+                const source = Array.isArray(last?.dice) ? last.dice : Array.isArray(state.context.discardedPageDice)
+                    ? state.context.discardedPageDice : state.context.currentPageDice;
+                const limit = String(block.maxDice ?? '').trim() === '' ? MAX_APPENDED_PAGE_DICE
+                    : Math.min(MAX_APPENDED_PAGE_DICE, Math.max(0, Math.trunc(evaluateSafeExpression(block.maxDice, state))));
+                for (const raw of (Array.isArray(source) ? source : []).slice(0, limit)) {
+                    // Clones intentionally keep no source hooks: self-copy and
+                    // recursive discard chains cannot travel with a cloned die.
+                    const [die] = validateCodexAsset({ kind: 'skill_lor', id: 'discarded.clone', name: 'discarded.clone',
+                        dice: [{ ...raw, hooks: {} }] }).dice;
+                    if (!appendDie(die, block.op)) break;
+                }
+                break;
+            }
+            case 'destroyTargetCurrentDie': {
+                state.modifiers.destroyTargetCurrentDie = true;
+                trace.push({ op: block.op, text: '立即破坏对方当前骰子并中断其重投与命中' });
+                break;
+            }
+            case 'destroyRemainingDice': {
+                state.modifiers.destroyRemainingDiceTargets.push(block.who);
+                trace.push({ op: block.op, who: block.who, text: `破坏${block.who === 'self' ? '自身' : '对方'}当前书页全部剩余骰子` });
                 break;
             }
             case 'addCounterDie': {
@@ -902,6 +984,19 @@ export function executeBlockList(blocks, initialContext = {}) {
             default:
                 throw new Error(`Unsupported block op: ${block.op}`);
         }
+    }
+
+    function appendDie(die, op) {
+        const initialCount = Array.isArray(state.context.currentPageDice) ? state.context.currentPageDice.length : 0;
+        const capacity = Math.max(0, MAX_APPENDED_PAGE_DICE - initialCount);
+        if ((budget.appendedDice ?? 0) >= capacity) {
+            trace.push({ op, capped: true, text: '当前书页骰子总数已达 8 颗上限' });
+            return false;
+        }
+        budget.appendedDice = (budget.appendedDice ?? 0) + 1;
+        state.modifiers.appendedPageDice.push(die);
+        trace.push({ op, die, text: `在书页末尾追加 ${die.category} 骰子 ${die.dieType} [${die.min}-${die.max}]` });
+        return true;
     }
 
     runList(validated);

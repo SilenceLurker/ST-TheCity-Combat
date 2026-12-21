@@ -7,6 +7,8 @@
  *   - `skill_lor` : Library of Ruina combat page (cost, range, dice[] with offense/defense/counter)
  */
 
+import { lorDeckLimits, validateDeckBonuses, validateLorDeck } from '../engine/lor-deck.js';
+
 export const CODEX_SCHEMA_VERSION = 1;
 
 export const DEFAULT_ASSET_LICENSE = 'CC-BY-NC-SA-4.0';
@@ -112,7 +114,7 @@ export const BLOCK_LIMITS = Object.freeze({
     maxBlocksPerList: 32,
     maxTotalSteps: 256,
     maxLoopIterations: 16,
-    maxDicePerLorPage: 8,
+    maxDicePerLorPage: 5,
     maxCoinsPerLcSkill: 8,
 });
 
@@ -125,7 +127,7 @@ export const DEFAULT_SQUAD_CAPS = Object.freeze({
 export const ACTOR_TARGETS = Object.freeze([
     'self', 'target', 'all_allies', 'all_enemies', 'lowest_hp_ally', 'random_allies', 'random_enemies',
 ]);
-export const LOR_PAGE_KEYWORDS = Object.freeze(['exhaust', 'fleeting', 'retain', 'singleton']);
+export const LOR_PAGE_KEYWORDS = Object.freeze(['exhaust', 'fleeting', 'retain', 'singleton', 'equip']);
 const exprField = (key, value) => ({ key, label: key, type: 'expr', default: value });
 const selectField = (key, options, value) => ({ key, label: key, type: 'select', options, default: value });
 const statusFields = [selectField('who', ACTOR_TARGETS, 'target'),
@@ -324,8 +326,14 @@ export const BLOCK_CATALOG = Object.freeze([
         { key: 'div', label: '分母', type: 'number', default: 1 },
         selectField('round', ['ceil', 'floor', 'round'], 'floor'), selectField('field', ['stacks', 'count'], 'stacks')]),
     atom('triggerStatusNow', 'status', '立即结算指定状态', [...statusFields, exprField('times', '1')]),
+    atom('addPageToHand', 'character', '直接置入手牌', [selectField('who', ACTOR_TARGETS, 'self'),
+        { key: 'pageId', label: '书页 ID', type: 'text', default: '' }, exprField('amount', '1')]),
     atom('discardCards', 'character', '丢弃手牌', [selectField('who', ACTOR_TARGETS, 'self'),
-        exprField('amount', '1'), selectField('strategy', ['random', 'lowest_cost', 'highest_cost'], 'lowest_cost')]),
+        exprField('amount', '1'), selectField('strategy', ['random', 'lowest_cost', 'highest_cost', 'same_name'], 'lowest_cost'),
+        selectField('destination', ['discard', 'deck_bottom'], 'discard')]),
+    atom('destroyTargetCurrentDie', 'dice', '破坏对方当前骰子', []),
+    atom('destroyRemainingDice', 'dice', '破坏本页全部剩余骰子', [selectField('who', ['target', 'self'], 'target')]),
+    atom('appendDiscardedPageDice', 'dice', '追加被弃书页骰子', [exprField('maxDice', String(MAX_APPENDED_PAGE_DICE))]),
     atom('modifyDieBounds', 'dice', '修正当前骰子上下限', [exprField('minDelta', '0'), exprField('maxDelta', '2')]),
     atom('modifyAllDicePower', 'dice', '修正本页所有骰子威力', [exprField('amount', '1')]),
     atom('modifyRemainingDicePower', 'dice', '修正后续所有骰子威力', [exprField('amount', '1')]),
@@ -375,7 +383,7 @@ export const BLOCK_CATALOG = Object.freeze([
         ],
     },
 ].map(spec => ({ ...spec, fields: [
-    ...spec.fields.map(field => field.key === 'who' && spec.op !== 'setCounterPersistence'
+    ...spec.fields.map(field => field.key === 'who' && !['setCounterPersistence', 'destroyRemainingDice'].includes(spec.op)
         ? { ...field, options: ACTOR_TARGETS } : field),
     ...(spec.fields.some(field => field.key === 'who') ? [exprField('targetCount', '2')] : []),
 ] })));
@@ -485,6 +493,9 @@ export function validateCodexAsset(asset) {
         const actor = { ...JSON.parse(JSON.stringify(asset)), ...base };
         actor.system = String(asset.system || 'lor');
         if (!['lor', 'lc'].includes(actor.system)) throw new TypeError('Actor system must be lor or lc.');
+        if (actor.system === 'lor' && actor.deckPageIds !== undefined) {
+            actor.deckPageIds = validateLorDeck(equipmentStrings(actor.deckPageIds, 'deckPageIds'), lorDeckLimits(actor.passives));
+        }
         for (const key of ['hp', 'maxHp', 'stagger', 'maxStagger', 'attackLevel', 'defenseLevel',
             'attackPower', 'defensePower', 'speed', 'maxResource', 'shield']) {
             if (actor[key] !== undefined && (typeof actor[key] !== 'number' || actor[key] < 0)) {
@@ -573,13 +584,17 @@ export function validateCodexAsset(asset) {
 
     // ASSET_KINDS.SKILL_LOR
     const rawDice = Array.isArray(asset.dice) ? asset.dice : [];
+    const keywords = validateKeywords(asset.keywords, LOR_PAGE_KEYWORDS);
+    if (keywords.includes('equip') && rawDice.length > 0) {
+        throw new RangeError('LoR equip page cannot contain combat dice.');
+    }
     if (rawDice.length > BLOCK_LIMITS.maxDicePerLorPage) {
         throw new RangeError(`LoR page cannot exceed ${BLOCK_LIMITS.maxDicePerLorPage} dice.`);
     }
     return {
         ...base,
         system: 'lor',
-        keywords: validateKeywords(asset.keywords, LOR_PAGE_KEYWORDS),
+        keywords,
         costModifierExpr: String(asset.costModifierExpr ?? '').trim(),
         cardRole: asset.cardRole === 'boss_gimmick' ? 'boss_gimmick' : 'player',
         rpDescription: String(asset.rpDescription || '').trim(),
@@ -596,7 +611,7 @@ export function validateCodexAsset(asset) {
             const dieType = LOR_DIE_TYPES.some(t => t.id === die?.dieType) ? die.dieType : 'slash';
             const hooks = {};
             const rawHooks = die?.hooks && typeof die.hooks === 'object' ? die.hooks : {};
-            for (const hookName of ['onRoll', 'onClashWin', 'onClashLose', 'onClashDraw', 'onHit', 'onEvadeSuccess', 'onBlockSuccess']) {
+            for (const hookName of ['onRoll', 'onClashStart', 'onClashWin', 'onClashLose', 'onClashDraw', 'onHit', 'onEvadeSuccess', 'onBlockSuccess']) {
                 if (Array.isArray(rawHooks[hookName]) && rawHooks[hookName].length > 0) {
                     hooks[hookName] = validateBlockList(rawHooks[hookName], 0, `dice[${idx}].hooks.${hookName}`);
                 }
@@ -654,6 +669,7 @@ function equipmentPassives(value = [], isLor = false) {
         }
         const result = { id: passive.id.trim(), name: passive.name.trim() };
         if (isLor) result.cost = equipmentInteger(passive.cost, 0, 0, Number.MAX_SAFE_INTEGER, 'passive.cost');
+        if (isLor && passive.deckBonuses !== undefined) result.deckBonuses = validateDeckBonuses(passive.deckBonuses);
         if (passive.effect !== undefined) {
             if (passive.effect?.kind !== ASSET_KINDS.EFFECT) throw new TypeError('An embedded passive must be an effect asset.');
             result.effect = validateCodexAsset(passive.effect);
@@ -676,8 +692,12 @@ function validateEquipmentAsset(asset, base) {
         rpDescription: String(asset.rpDescription ?? '').trim(),
         maxHp: equipmentInteger(asset.maxHp, lor ? 80 : 150, 1, 99999, 'maxHp'),
         hpResistances: resistanceMap(asset.hpResistances) };
+    for (const field of ['level', 'attackLevel', 'defenseLevel']) {
+        if (asset[field] !== undefined) common[field] = equipmentInteger(asset[field], 1, 1, Number.MAX_SAFE_INTEGER, field);
+    }
     if (lor) {
         const dice = asset.speedDice === undefined ? [{ min: 2, max: 6 }] : asset.speedDice;
+        const passives = equipmentPassives(asset.passives, true);
         if (!Array.isArray(dice) || !dice.length || dice.length > 6) throw new RangeError('speedDice must contain 1..6 dice.');
         return { ...common,
             maxStagger: equipmentInteger(asset.maxStagger, 40, 1, 99999, 'maxStagger'),
@@ -689,9 +709,9 @@ function validateEquipmentAsset(asset, base) {
             }),
             staggerResistances: resistanceMap(asset.staggerResistances),
             passiveCostLimit: equipmentInteger(asset.passiveCostLimit, 8, 0, Number.MAX_SAFE_INTEGER, 'passiveCostLimit'),
-            passives: equipmentPassives(asset.passives, true),
+            passives,
             exclusivePageIds: equipmentStrings(asset.exclusivePageIds, 'exclusivePageIds'),
-            deckPageIds: equipmentStrings(asset.deckPageIds, 'deckPageIds'),
+            deckPageIds: validateLorDeck(equipmentStrings(asset.deckPageIds, 'deckPageIds'), lorDeckLimits(passives)),
             lootTable: validateLootTable(asset.lootTable),
         };
     }
@@ -703,7 +723,7 @@ function validateEquipmentAsset(asset, base) {
     }
     const slots = asset.skillSlots === undefined ? {} : equipmentObject(asset.skillSlots, 'skillSlots');
     const skillSlots = Object.fromEntries(['skill1Id', 'skill2Id', 'skill3Id', 'defenseSkillId'].map(key => {
-        const id = slots[key] === undefined ? '' : slots[key];
+        const id = slots[key] === undefined ? (asset[key] ?? '') : slots[key];
         if (typeof id !== 'string') throw new TypeError(`${key} must be a string.`);
         return [key, id.trim()];
     }));

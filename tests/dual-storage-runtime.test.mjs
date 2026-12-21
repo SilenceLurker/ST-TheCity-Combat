@@ -92,19 +92,11 @@ function createMockAmily2Bus(userTables = []) {
                 throw err;
             }
             for (const op of operations) {
-                if (op.op === 'update' && op.recordId) {
-                    const idx = table.records.findIndex(r => r.recordId === op.recordId || r.actorId === op.recordId);
-                    if (idx >= 0) {
-                        table.records[idx] = {
-                            ...table.records[idx],
-                            ...structuredClone(op.patch || op.values || op.record || {}),
-                        };
-                    }
-                } else if (op.op === 'upsert' && op.record) {
-                    const idx = table.records.findIndex(r => r.actorId === op.record.actorId);
-                    if (idx >= 0) table.records[idx] = structuredClone(op.record);
-                    else table.records.push(structuredClone(op.record));
-                }
+                assert.equal(op.action, 'update');
+                assert.equal(op.tableId, table.tableId);
+                const record = table.records.find(r => r.recordId === op.recordId);
+                assert.ok(record, 'Missing temporary actor record');
+                record.values = { ...record.values, ...structuredClone(op.values) };
             }
             group.revision += 1;
             group.metadata = {
@@ -182,6 +174,61 @@ function createMockAmily2Bus(userTables = []) {
         moduleTables,
         publicRegistry,
     };
+}
+
+for (const useBus of [false, true]) {
+    test(`LoR deck persists opening hand, reservations and next scene draw (${useBus ? 'bus' : 'standalone'})`, async () => {
+        const context = { chatId: 'deck-test', characterId: '0', chatMetadata: {} };
+        const mock = useBus ? createMockAmily2Bus() : null;
+        const service = createCombatRuntimeService({ getContext: () => context, getBus: () => mock?.bus,
+            saveMetadata: () => {}, storageMode: STORAGE_MODES.AUTO });
+        const pages = Array.from({ length: 9 }, (_, i) => ({
+            kind: 'skill_lor', id: 'page' + i, name: 'Card ' + i,
+            dice: [{ min: 1, max: 1, category: 'offense', dieType: 'slash' }],
+        }));
+        const started = await service.startEncounterFromSeeds(SAMPLE_SEED_TEXT, {
+            seed: 'opening', encounterId: 'deck-test',
+            lorDecks: { '罗兰:1': { pages, deckPageIds: pages.map(p => p.id) } },
+        });
+        assert.equal(started.storageMode, useBus ? 'amily2-bus' : 'standalone');
+        const [a, b] = started.combatants;
+        assert.equal(started.rngCursor.drawCount, 8);
+        assert.equal(a.handPages.length, 4);
+        const slots = [
+            { slotId: 'a', actorId: a.id, campId: 'A', speed: 6, skillId: a.handPages[0].id, targetSlotId: 'b' },
+            { slotId: 'b', actorId: b.id, campId: 'B', speed: 4, skillId: b.skills[0].id, targetSlotId: 'a' },
+        ];
+        const resolve = selected => service.resolveEncounterRound({ encounterId: started.encounterId,
+            revision: started.revision, slots: selected, chains: deriveSimpleCombatChains(selected) });
+        await assert.rejects(resolve([{ ...slots[0], skillId: a.deck[0].id }, slots[1]]), /not available/);
+        await assert.rejects(resolve([...slots, { ...slots[0], slotId: 'c', speed: 5 }]), /not available/);
+        const unchanged = await service.restoreEncounter({ encounterId: started.encounterId });
+        assert.deepEqual(unchanged.rngCursor, started.rngCursor);
+        assert.deepEqual(unchanged.combatants[0].handPages, a.handPages);
+        const result = await resolve(slots);
+        const restored = await service.restoreEncounter({ encounterId: started.encounterId });
+        const next = restored.combatants[0];
+        assert.equal(next.handCount, 4);
+        assert.equal(next.deckCount, 4);
+        assert.equal(next.cardsDrawn, 5);
+        assert.equal(next.discardCount, 1);
+        assert.equal(next.discardPile[0].id, slots[0].skillId);
+        assert.deepEqual(next.handPages, [...a.handPages.slice(1), a.deck[0]]);
+        assert.deepEqual(next.handPages, result.combatants[0].handPages);
+        assert.deepEqual(restored.rngCursor, result.rngCursor);
+        // Play through the last card in the draw pile and into the first reshuffle.
+        let current = restored;
+        for (let scene = 2; scene <= 6; scene++) {
+            slots[0].skillId = current.combatants[0].handPages[0].id;
+            current = await service.resolveEncounterRound({ encounterId: current.encounterId,
+                revision: current.revision, slots, chains: deriveSimpleCombatChains(slots) });
+        }
+        const afterShuffle = (await service.restoreEncounter({ encounterId: started.encounterId })).combatants[0];
+        assert.equal(afterShuffle.handCount, 4);
+        assert.equal(afterShuffle.deckCount, 5);
+        assert.equal(afterShuffle.discardCount, 0);
+        assert.deepEqual([...afterShuffle.handPages, ...afterShuffle.deck].map(p => p.id).sort(), pages.map(p => p.id));
+    });
 }
 
 test('standalone mode runs full encounter lifecycle, persists to chatMetadata, and injects prompt report', async () => {

@@ -1,5 +1,8 @@
 import { combatServiceAdapter } from './combat-service-adapter.js';
 import { deriveSimpleCombatChains } from './combat-chain-derivation.js';
+import { getLorebookBridge } from './lorebook-bridge-client.js';
+import { buildCombatantFromLoadout } from '../codex/lorebook-binding.js';
+import { BUILTIN_CODEX_PRESETS } from '../codex/presets.js';
 import { eventSource, event_types } from '/script.js';
 
 function getStandaloneAccessDecision() {
@@ -585,6 +588,10 @@ function syncControls() {
         amily2_combat_seed: allowed && !active,
         amily2_combat_start: allowed && !active && sourceReady,
         amily2_combat_legacy_start: allowed && !active,
+        amily2_combat_lb_system: allowed && !active,
+        amily2_combat_lb_enemy_fallback: allowed && !active,
+        amily2_combat_lb_refresh: allowed && !active,
+        amily2_combat_lb_start: allowed && !active,
         amily2_combat_source_refresh: allowed && !active,
         amily2_combat_character_table: allowed && !active && Boolean(uiState.source.catalog),
         amily2_combat_skill_table: allowed && !active && Boolean(uiState.source.catalog),
@@ -686,10 +693,16 @@ function renderEncounter() {
             ['阵营', member?.faction ?? '-'],
             ['模式', member?.mode ?? '-'],
             ['HP', `${numberOr(member?.hp, 0)} / ${numberOr(member?.maxHp, 0)}`],
+            ...(Number.isFinite(Number(member?.stagger)) && String(member?.mode).toUpperCase() === 'LOR'
+                ? [['混乱', `${numberOr(member.stagger, 0)} / ${numberOr(member.maxStagger, 0)}`]]
+                : []),
             ['资源', formatResource(member)],
             ['攻防等级', `${numberOr(member?.attackLevel, 0)} / ${numberOr(member?.defenseLevel, 0)}`],
             ['速度', numberOr(member?.speed, 0)],
             ['状态', Array.isArray(member?.statuses) && member.statuses.length ? member.statuses.join('、') : '-'],
+            ...(Array.isArray(member?.handPages)
+                ? [['手牌/牌库', `手牌 ${member.handPages.length} · 牌库 ${member.deck?.length ?? 0} · 弃牌 ${member.discardPile?.length ?? 0}`]]
+                : []),
             ['技能', Array.isArray(member?.skills) ? member.skills.length : 0],
         ];
         for (const [label, value] of rows) {
@@ -708,6 +721,9 @@ function formatResource(member) {
         return `SP:${Number(member.sanity)}`;
     }
     const resource = member?.resource;
+    if (typeof resource === 'number' && Number.isFinite(resource)) {
+        return `光芒:${resource}`;
+    }
     if (!resource || typeof resource !== 'object') return String(resource ?? '-');
     if (Number.isFinite(Number(resource.value))) return `${resource.type || '-'}:${Number(resource.value)}`;
     return String(resource.raw || resource.type || '-');
@@ -733,9 +749,26 @@ function leastUsedCombatantId() {
     return String([...counts.entries()].sort((left, right) => left[1] - right[1])[0][0]);
 }
 
+function selectableSkillsForActor(actor) {
+    if (Array.isArray(actor?.handPages)) {
+        return actor.handPages;
+    }
+    return Array.isArray(actor?.skills) ? actor.skills : [];
+}
+
+function formatSkillOptionLabel(skill) {
+    if (skill?.kind === 'skill_lor') {
+        return `${skill.name} · ${skill.cost ?? 0}费 (${skill.dice?.length ?? 0}骰)`;
+    }
+    if (skill?.kind === 'skill_lc') {
+        return `${skill.name} · 基础${skill.basePower ?? 0}/币${skill.coinPower ?? 0} (${skill.coins?.length ?? 0}币)`;
+    }
+    return `${skill?.name || skill?.id || '未命名'} · ${skill?.type || '技能'}`;
+}
+
 function createSlotModel(actorId = leastUsedCombatantId()) {
     const actor = combatantById(actorId);
-    const firstSkill = Array.isArray(actor?.skills) ? actor.skills[0] : null;
+    const firstSkill = selectableSkillsForActor(actor)[0] || null;
     return {
         slotId: nextSlotId(),
         actorId: String(actor?.id || ''),
@@ -798,12 +831,12 @@ function renderSlots() {
 
         const skillSelect = createSelectField('技能', 'skill');
         const actor = combatantById(slot.actorId);
-        const skills = Array.isArray(actor?.skills) ? actor.skills : [];
+        const skills = selectableSkillsForActor(actor);
         if (skills.length === 0) {
-            skillSelect.select.append(option('', '没有可用技能'));
+            skillSelect.select.append(option('', Array.isArray(actor?.handPages) ? '当前手牌为空' : '没有可用技能'));
         } else {
             for (const skill of skills) {
-                skillSelect.select.append(option(skill.id, `${skill.name} · ${skill.type}`));
+                skillSelect.select.append(option(skill.id, formatSkillOptionLabel(skill)));
             }
         }
         if (!skills.some(skill => String(skill.id) === slot.skillId)) {
@@ -905,7 +938,7 @@ function collectRoundInput() {
     const slots = uiState.slots.map((slot, index) => {
         const actor = combatantById(slot.actorId);
         if (!actor) throw new Error(`${slot.slotId} 没有有效行动者。`);
-        if (!actor.skills?.some(skill => String(skill.id) === slot.skillId)) {
+        if (!selectableSkillsForActor(actor).some(skill => String(skill.id) === slot.skillId)) {
             throw new Error(`${slot.slotId} 没有选择有效技能。`);
         }
         const speed = Number(slot.speed);
@@ -972,11 +1005,17 @@ function formatLifecycleReport(label, result) {
     if (Number.isFinite(Number(result?.currentRound))) lines.push(`当前回合：${Number(result.currentRound)}`);
     if (Number.isFinite(Number(result?.revision))) lines.push(`修订：${Number(result.revision)}`);
 
-    const summaries = Array.isArray(result?.roundSummaries) ? result.roundSummaries : [];
     const actions = Array.isArray(result?.actionResults) ? result.actionResults : [];
+    const proseReports = actions
+        .map((item, idx) => item?.resolution?.reportText ? `[行动 ${idx + 1}] ${item.resolution.reportText}` : '')
+        .filter(Boolean);
+    const summaries = Array.isArray(result?.roundSummaries) ? result.roundSummaries : [];
+    if (proseReports.length) {
+        lines.push('', '拼点战报：', ...proseReports);
+    }
     if (summaries.length) {
         lines.push('', '回合摘要：', JSON.stringify(summaries, null, 2));
-    } else if (actions.length) {
+    } else if (actions.length && !proseReports.length) {
         lines.push('', '行动结果：', JSON.stringify(actions, null, 2));
     } else if (Array.isArray(result?.combatants)) {
         lines.push('', `角色数量：${result.combatants.length}`);
@@ -1141,6 +1180,10 @@ function endEncounter() {
         setOperationStatus('已取消结束');
         return;
     }
+    const snapshotCombatants = Array.isArray(uiState.encounter?.combatants)
+        ? JSON.parse(JSON.stringify(uiState.encounter.combatants))
+        : [];
+    const snapshotReport = String(byId('amily2_combat_report')?.textContent || '');
     const options = {
         encounterId: uiState.encounter.encounterId,
         revision: Number(uiState.encounter.revision),
@@ -1161,6 +1204,11 @@ function endEncounter() {
             uiState.slots = [];
             renderSlots();
             setReport(formatLifecycleReport('战斗已结束', result));
+            void globalThis.TheCityCombat?.notifyEncounterEnded?.(
+                result,
+                snapshotCombatants,
+                snapshotReport,
+            );
         },
     );
 }
@@ -1179,6 +1227,7 @@ function resolveRound() {
         result => {
             mergeEncounterResult(result, { resetSlots: true });
             setReport(formatLifecycleReport('整回合结算完成', result));
+            void globalThis.TheCityCombat?.notifyRoundResolved?.(result);
         },
     );
 }
@@ -1187,6 +1236,105 @@ function bindPanelEvents(panel) {
     bindingAbortController?.abort();
     bindingAbortController = new AbortController();
     const { signal } = bindingAbortController;
+
+    function fallbackPresetLoadout(system, roleLabel) {
+        const cloned = JSON.parse(JSON.stringify(BUILTIN_CODEX_PRESETS));
+        if (system === 'lor') {
+            return {
+                ownerName: roleLabel,
+                activeKeyPage: cloned.find(item => item.id === 'lor.key_page.fixer_demo') || null,
+                lorSkills: cloned.filter(item => item.kind === 'skill_lor'),
+            };
+        }
+        return {
+            ownerName: roleLabel,
+            activeIdentity: cloned.find(item => item.id === 'lc.identity.sinner_demo') || null,
+            lcSkills: cloned.filter(item => item.kind === 'skill_lc'),
+        };
+    }
+
+    async function refreshLorebookLoadoutPreview() {
+        const sumEl = byId('amily2_combat_lb_summary');
+        const sys = byId('amily2_combat_lb_system')?.value === 'lc' ? 'lc' : 'lor';
+        if (!sumEl) return;
+        try {
+            const bridge = await getLorebookBridge();
+            const [status, personaLoadout, charLoadout] = await Promise.all([
+                bridge.getHostStatus(),
+                bridge.readCombatLoadout({ scope: 'persona', system: sys }),
+                bridge.readCombatLoadout({ scope: 'character', system: sys }),
+            ]);
+            const userCount = personaLoadout?.skills?.length || 0;
+            const charCount = charLoadout?.skills?.length || 0;
+            sumEl.textContent =
+                `{{user}} (${status.persona.name}): 书「${personaLoadout?.bookName || '未建书'}」(${userCount} 技能`
+                + `${userCount === 0 ? '，开战将兜底内置示范卡组' : ''}) ｜ `
+                + `{{char}} (${status.character.hasCharacter ? status.character.name : '未选角色'}): 书「${charLoadout?.bookName || '未建书'}」(${charCount} 技能)`;
+        } catch (error) {
+            sumEl.textContent = `读取世界书配装失败：${error?.message || error}`;
+        }
+    }
+
+    function startLorebookEncounter() {
+        if (isActiveEncounter()) {
+            setStatus('当前战斗仍在进行中；请先结束当前战斗，再开始新的战斗。', 'error');
+            setOperationStatus('请先结束当前战斗');
+            return;
+        }
+        const sys = byId('amily2_combat_lb_system')?.value === 'lc' ? 'lc' : 'lor';
+        const enemyFallback = byId('amily2_combat_lb_enemy_fallback')?.value || 'auto_preset';
+        const seed = String(byId('amily2_combat_seed')?.value || '').trim();
+        void runOperation(
+            '世界书配装初始化战斗',
+            async () => {
+                const bridge = await getLorebookBridge();
+                const [status, personaLoadout, charLoadout] = await Promise.all([
+                    bridge.getHostStatus(),
+                    bridge.readCombatLoadout({ scope: 'persona', system: sys }),
+                    bridge.readCombatLoadout({ scope: 'character', system: sys }),
+                ]);
+                const effectivePersona = (personaLoadout?.skills?.length || 0) > 0
+                    ? personaLoadout
+                    : fallbackPresetLoadout(sys, status.persona.name || 'User');
+                const ally = buildCombatantFromLoadout({
+                    id: 'lorebook_user',
+                    name: status.persona.name || 'User',
+                    faction: DEFAULT_PARTY_FACTION,
+                    system: sys,
+                    loadout: effectivePersona,
+                });
+
+                const hasCharSkills = (charLoadout?.skills?.length || 0) > 0;
+                if (!hasCharSkills && enemyFallback === 'strict_char') {
+                    throw new Error(`角色「${status.character.name || 'Character'}」当前世界书缺少 ${sys.toUpperCase()} 战斗书页/技能。`);
+                }
+                const charDisplayName = status.character.hasCharacter ? status.character.name : '都市示范对手';
+                const effectiveChar = hasCharSkills
+                    ? charLoadout
+                    : fallbackPresetLoadout(sys, `${charDisplayName}(陪练)`);
+                const enemyName = hasCharSkills ? charDisplayName : `${charDisplayName}（陪练）`;
+                const enemy = buildCombatantFromLoadout({
+                    id: 'lorebook_char',
+                    name: enemyName,
+                    faction: DEFAULT_ENEMY_FACTION,
+                    system: sys,
+                    loadout: effectiveChar,
+                });
+                return combatServiceAdapter.startEncounterFromLoadouts([ally, enemy], seed ? { seed } : {});
+            },
+            result => {
+                mergeEncounterResult(result, { resetSlots: true });
+                setReport(formatLifecycleReport('战斗已由世界书配装初始化', result));
+            },
+        );
+    }
+
+    panel.querySelector('#amily2_combat_lb_refresh')
+        ?.addEventListener('click', () => void refreshLorebookLoadoutPreview(), { signal });
+    panel.querySelector('#amily2_combat_lb_system')
+        ?.addEventListener('change', () => void refreshLorebookLoadoutPreview(), { signal });
+    panel.querySelector('#amily2_combat_lb_start')
+        ?.addEventListener('click', startLorebookEncounter, { signal });
 
     panel.querySelector('#amily2_combat_start')
         ?.addEventListener('click', startEncounter, { signal });
@@ -1278,6 +1426,7 @@ export function bindCombatPanel(root = document.getElementById('amily2_combat_pa
     renderTableSource();
     renderEncounter();
     renderSlots();
+    panel.querySelector('#amily2_combat_lb_refresh')?.click();
 }
 
 export function unbindCombatPanel(root = boundPanel) {
@@ -1295,5 +1444,15 @@ export function refreshCombatPanel() {
     renderTableSource();
     renderEncounter();
     renderSlots();
+    if (!isActiveEncounter() && !uiState.busy) {
+        void combatServiceAdapter.restoreEncounter({})
+            .then(res => {
+                if (res?.active && !isActiveEncounter()) {
+                    mergeEncounterResult(res, { resetSlots: true });
+                }
+            })
+            .catch(() => {});
+    }
+    byId('amily2_combat_lb_refresh')?.click();
     return uiState.allowed;
 }

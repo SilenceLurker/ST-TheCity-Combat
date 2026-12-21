@@ -17,6 +17,9 @@ export const combatServiceAdapter = Object.freeze({
     previewTableSource(selection) {
         return getCombatRuntimeService().previewCombatTableSource(selection);
     },
+    startEncounterFromLoadouts(combatants, options = {}) {
+        return getCombatRuntimeService().startEncounterFromLoadouts(combatants, options);
+    },
     startEncounterFromTableSelection(selection, options = {}) {
         return getCombatRuntimeService().startEncounterFromTableSelection(selection, options);
     },

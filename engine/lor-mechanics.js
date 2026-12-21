@@ -61,13 +61,13 @@ export function advanceEmotionLevelIfReady(state, thresholds = DEFAULT_EMOTION_T
         lean: next.positive > next.negative ? 'positive' : next.negative > next.positive ? 'negative' : 'neutral' };
 }
 
-export function runDieHookBlocks({ dieSpec, hookName, selfActor, targetActor, eventPayload = {} }) {
-    if (!['onRoll', 'onClashWin', 'onClashLose', 'onClashDraw', 'onHit', 'onEvadeSuccess', 'onBlockSuccess'].includes(hookName)) {
+export function runDieHookBlocks({ dieSpec, hookName, selfActor, targetActor, eventPayload = {}, context = {}, rng }) {
+    if (!['onRoll', 'onClashStart', 'onClashWin', 'onClashLose', 'onClashDraw', 'onHit', 'onEvadeSuccess', 'onBlockSuccess'].includes(hookName)) {
         throw new TypeError(`Unsupported LoR die hook: ${hookName}`);
     }
     assertCombatNumericTree({ dieSpec, selfActor, targetActor, eventPayload }, 'LoR hook input');
     const result = executeBlockList(dieSpec?.hooks?.[hookName] || [], {
-        mode: 'skill', system: 'lor', self: selfActor, target: targetActor, event: eventPayload,
+        mode: 'skill', system: 'lor', self: selfActor, target: targetActor, event: eventPayload, context, rng,
     });
     assertCombatNumericTree(result, 'LoR hook result');
     return { ...result, modifiers: result.state.modifiers };

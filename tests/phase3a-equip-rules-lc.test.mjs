@@ -133,11 +133,22 @@ test('ancient rules is strictly single-target, positively budgeted and has a lic
         assert.equal(result.state.modifiers.counterPersistenceGranted, true);
         assert.match(result.trace[0].text, /古老规则/);
     }
-    assert.equal(evaluateAssetPowerBudget({ kind: 'effect', execute: [{ op: 'setCounterPersistence', who: 'self' }] }).score, 14);
+    assert.equal(evaluateAssetPowerBudget({ kind: 'effect', execute: [{ op: 'setCounterPersistence', who: 'self' }] }).score, 28);
     const preset = validateCodexAsset(BUILTIN_CODEX_PRESETS.find(asset => asset.id === 'lor.page.ancient_rules'));
+    assert.equal(preset.dice.length, 0);
+    assert.deepEqual(preset.onUse.map(block => block.op), ['setCounterPersistence']);
     assert.equal(preset.cost, 2);
     assert.equal(preset.license, 'CC-BY-NC-SA-4.0');
-    assert.equal(evaluateAssetPowerBudget(preset).suggestedCost, 2);
+    const budget = evaluateAssetPowerBudget(preset);
+    assert.equal(budget.suggestedCost, 2);
+    assert.equal(budget.costWarning, '');
+    assert.equal(budget.tierFloor?.tierId, 'star_of_the_city');
+    assert.equal(budget.tier.id, 'star_of_the_city');
+    assert.ok(preset.keywords.includes('equip'));
+    assert.throws(() => validateCodexAsset({
+        ...preset,
+        dice: [{ category: 'offense', dieType: 'slash', min: 3, max: 6 }],
+    }), RangeError);
     assert.ok(preset.rpDescription.length > 0);
 });
 
@@ -158,13 +169,21 @@ test('ordinary used counters expire at page end while protected counters interce
     assert.equal(initial.persistCounterDiceThisScene, undefined);
 });
 
-test('the ancient rules preset can establish standby counters without regular page dice', () => {
+test('the ancient rules preset only grants counter persistence without creating dice of its own', () => {
     const ancient = BUILTIN_CODEX_PRESETS.find(asset => asset.id === 'lor.page.ancient_rules');
-    const first = lor({ dice: [die(1)] }, { defenderSkill: ancient });
-    assert.equal(first.defender.persistCounterDiceThisScene, true);
-    assert.equal(first.defender.counterDice.length, 1);
-    assert.ok(first.damage.toAttacker >= 5);
-    const next = lor({ dice: [die(1)] }, { defender: first.defender });
+    const bare = lor({ dice: [die(1)] }, { defenderSkill: ancient });
+    assert.equal(bare.defender.persistCounterDiceThisScene, true);
+    assert.equal((bare.defender.counterDice ?? []).length, 0);
+    assert.equal(bare.damage.toDefender, 1);
+
+    const withStandby = lor({ dice: [die(1)] }, {
+        defender: actor('B', { counterDice: [counter(6)] }),
+        defenderSkill: ancient,
+    });
+    assert.equal(withStandby.defender.persistCounterDiceThisScene, true);
+    assert.equal(withStandby.defender.counterDice.length, 1);
+    assert.ok(withStandby.damage.toAttacker >= 5);
+    const next = lor({ dice: [die(1)] }, { defender: withStandby.defender });
     assert.equal(next.defender.counterDice.length, 1);
     assert.ok(next.damage.toAttacker >= 5);
 });
@@ -233,15 +252,15 @@ test('a variable die extrema reflects the actual raw roll rather than power-modi
     assert.equal(result.clashes[0].attackTotal, hit.rolled + 50);
 });
 
-test('appended dice are hook-free and bounded to eight per execution and per actor action', () => {
+test('appended dice are hook-free and bounded to eight per execution and eight total dice per page', () => {
     assert.equal(MAX_APPENDED_PAGE_DICE, 8);
     const repeat = [{ op: 'repeat', times: '16', body: [{ op: 'appendPageDie', min: '2', max: '2' }] }];
     const executed = executeBlockList(repeat, { mode: 'skill' });
     assert.equal(executed.state.modifiers.appendedPageDice.length, 8);
     assert.ok(executed.state.modifiers.appendedPageDice.every(die => Object.keys(die.hooks).length === 0));
     const result = lor({ dice: [die(7, 7, { onHit: repeat }), die(7, 7, { onHit: repeat })] });
-    assert.equal(result.clashes.length, 10);
-    assert.equal(result.damage.toDefender, 30);
+    assert.equal(result.clashes.length, 8);
+    assert.equal(result.damage.toDefender, 26);
     const stored = lor({ onUse: [{ op: 'appendPageDie', category: 'counter', min: '4', max: '4' }], dice: [die(1)] });
     assert.equal(stored.clashes.length, 1);
     assert.equal(stored.attacker.counterDice.length, 1);
