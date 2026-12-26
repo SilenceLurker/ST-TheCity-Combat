@@ -1,0 +1,11 @@
+{
+  "name": "st-thecity-combat-stage",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "build:preview": "node dev/build-preview.mjs"
+  }
+}

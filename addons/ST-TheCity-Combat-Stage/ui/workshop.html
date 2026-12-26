@@ -1,0 +1,178 @@
+<dialog id="studio" aria-labelledby="stageTitle">
+  <header class="top">
+    <div class="brand" id="grip">
+      <span class="mark" data-i="film"></span>
+      <div><h1 id="stageTitle">演出工坊</h1><small>THE CITY &nbsp;/&nbsp; COMBAT STAGE</small></div>
+    </div>
+    <span id="connection" class="chip"></span>
+    <span class="fill"></span>
+    <div class="row full top-tools">
+      <button id="readProject" data-i="import">导入工程</button>
+      <input type="file" id="projectFile" accept=".json,application/json" hidden>
+      <button id="backup" data-i="export">导出工程</button>
+    </div>
+    <button id="mini" data-i="mini" title="切换演出小窗">小窗</button>
+    <button id="close" class="icon" data-i="close" title="关闭工坊" aria-label="关闭工坊"></button>
+  </header>
+  <div class="desk">
+    <section class="monitor">
+      <div class="viewbar row">
+        <div class="switch">
+          <button id="preview" aria-pressed="true">素材预览</button>
+          <button id="live" aria-pressed="false">战斗现场</button>
+        </div>
+        <span class="fill"></span>
+        <button class="icon" data-i="refresh" id="sync" title="读取当前战局" aria-label="读取当前战局"></button>
+        <label class="background"><span class="full">背景</span><select id="background" aria-label="演出背景"></select></label>
+      </div>
+      <div class="screen">
+        <canvas id="stage" width="1280" height="720" aria-label="战斗舞台"></canvas>
+        <span id="caption"></span>
+        <span class="corners"></span>
+      </div>
+      <div class="transport row">
+        <button class="icon" id="play" title="播放或暂停" aria-label="播放或暂停"></button>
+        <button class="icon" id="replay" data-i="replay" title="从头回放" aria-label="从头回放"></button>
+        <div class="row fill" id="progress">
+          <input id="seek" type="range" min="0" max="0" value="0" step="1" aria-label="选择帧">
+          <output id="frame">00 / 00</output>
+        </div>
+        <span id="roundInfo" class="fill" hidden></span>
+        <label class="check full"><input id="auto" type="checkbox">开战时显示小窗</label>
+      </div>
+      <div class="full" id="filmEditor">
+        <div id="strip" aria-label="帧序列"></div>
+        <div class="row edits" id="edits" hidden>
+          <button id="left" data-i="left">前移</button>
+          <button id="right" data-i="right">后移</button>
+          <button id="cut">移除帧</button>
+          <button id="resetOrder">恢复顺序</button>
+          <span class="fill"></span>
+          <button id="saveFrame" data-i="export">当前帧</button>
+          <button id="saveSheet" data-i="export">图集</button>
+        </div>
+      </div>
+      <div class="library full">
+        <div class="row">
+          <h2>素材库 <span id="amount">0</span></h2>
+          <span class="fill"></span>
+          <button class="link" id="fresh" data-i="add">新素材</button>
+          <button class="link danger" id="remove" data-i="trash" hidden>删除素材</button>
+        </div>
+        <div id="items"></div>
+      </div>
+    </section>
+    <section class="inspector full">
+      <nav class="tabs">
+        <button id="importTab" aria-pressed="true" data-i="photo">导入</button>
+        <button id="generateTab" aria-pressed="false" data-i="star">AI 生图</button>
+        <button id="draftTab" aria-pressed="false" data-i="role">角色草稿</button>
+      </nav>
+      <div class="scroll">
+        <fieldset id="inputs">
+          <section id="art" class="stack">
+            <div class="grid two target">
+              <label><span id="nameLabel">角色名</span><input id="name" maxlength="64" list="names" placeholder="与参战角色同名"></label>
+              <datalist id="names"></datalist>
+              <label>素材类型<select id="pose"></select></label>
+            </div>
+            <div class="grid two" id="binding">
+              <label>单位 ID（可选）<input id="bind" maxlength="160" placeholder="同名时指定"></label>
+              <label>从当前战局选取<select id="unit"></select></label>
+            </div>
+            <div class="rule"></div>
+            <div class="row">
+              <strong id="layoutTitle">PNG 排列</strong>
+              <span class="fill"></span>
+              <div class="switch">
+                <button id="sequence" aria-pressed="true">单图 / 序列</button>
+                <button id="sheet" aria-pressed="false">精灵图</button>
+              </div>
+            </div>
+            <div class="grid three" id="grid" hidden>
+              <label>列数<input id="cols" type="number" min="1" max="64" value="4"></label>
+              <label>行数<input id="rows" type="number" min="1" max="64" value="2"></label>
+              <label>有效帧<input id="count" type="number" min="1" max="8" value="8"></label>
+            </div>
+            <section id="local" class="stack">
+              <input type="file" id="png" accept=".png,image/png" multiple hidden>
+              <button id="drop">
+                <span data-i="import"></span>
+                <strong id="dropTitle">选择或拖入 PNG</strong>
+                <small id="dropHint">多张图片按文件名中的数字排序</small>
+              </button>
+            </section>
+            <section id="ai" class="stack" hidden>
+              <div class="grid two">
+                <label>生图入口<select id="provider">
+                  <option value="tavern">酒馆图像生成</option><option value="independent">独立 API</option>
+                </select></label>
+                <label>输出尺寸<select id="size">
+                  <option value="auto">跟随生图源</option>
+                  <option>512x512</option><option>768x768</option><option>1024x1024</option>
+                  <option>1536x1024</option><option>1024x1536</option><option>1344x768</option><option>768x1344</option>
+                </select></label>
+              </div>
+              <section id="independent" class="stack" hidden>
+                <label>接口地址<input id="url" type="url" autocomplete="off" placeholder="https://…/v1/images/generations"></label>
+                <div class="grid two">
+                  <label>模型<input id="model" maxlength="180" autocomplete="off" placeholder="模型 ID"></label>
+                  <label>密钥（可选）<input id="token" type="password" autocomplete="off" placeholder="仅本次打开有效"></label>
+                </div>
+                <p>浏览器直连兼容接口，需要允许跨域请求。密钥仅随生成请求发送。</p>
+              </section>
+              <label>画面描述<textarea id="brief" maxlength="2400" rows="4" placeholder="写下角色外貌、动作与画风，或描述战场的光线和远景…"></textarea></label>
+              <details><summary>查看本次提示词</summary><pre id="prompt"></pre></details>
+              <button class="secondary" id="makeImage" data-i="star">生成一张并预览</button>
+              <p id="costHint">使用酒馆当前生图配置，结果会存入酒馆图库，聊天中不发图。</p>
+            </section>
+            <div class="rule"></div>
+            <div class="grid three adjust">
+              <label>帧率 / FPS<input id="fps" type="number" min="1" max="30" value="8"></label>
+              <label>大小 / %<input id="scale" type="number" min="25" max="180" value="100"></label>
+              <label class="check"><input id="loop" type="checkbox" checked>循环</label>
+            </div>
+            <div class="row keying">
+              <label class="check"><input type="checkbox" id="useKey">去除底色</label>
+              <input type="color" value="#00ff00" id="key" aria-label="透明色">
+              <label class="inline">容差<input type="number" min="0" max="255" value="45" id="tolerance"></label>
+            </div>
+            <p id="details">建议角色面向右侧，脚底对齐。敌方立绘会自动镜像。</p>
+          </section>
+          <section id="draft" class="stack" hidden>
+            <div class="row">
+              <select id="drafts" class="fill" aria-label="已保存的角色草稿"></select>
+              <button id="newDraft" data-i="add">新建</button>
+              <button id="deleteDraft" class="icon danger" data-i="trash" title="删除草稿" aria-label="删除草稿"></button>
+            </div>
+            <div class="grid two">
+              <label>战斗体系<select id="mode"><option value="lor">LoR · 核心书页</option><option value="lc">LC · 人格</option></select></label>
+              <label>角色名<input id="roleName" maxlength="64" placeholder="也可由模型拟名"></label>
+            </div>
+            <label>角色构想与外貌<textarea id="description" maxlength="1200" rows="3" placeholder="例如，巡夜的旧城钟表匠，穿深蓝雨衣，善于格挡后反击…"></textarea></label>
+            <div class="row">
+              <button class="secondary fill" id="makeRole" data-i="star">酒馆生成草稿</button>
+              <button id="toArt" data-i="photo">用设定生图</button>
+            </div>
+            <p>只向当前酒馆文本模型提交上面的构想、名称和结构要求。生成后可修改各项数值。</p>
+            <div class="rule"></div>
+            <div id="stats" class="grid three"></div>
+            <div id="skills" class="stack"></div>
+            <p id="packNote"></p>
+          </section>
+        </fieldset>
+      </div>
+      <div class="actions row">
+        <button class="primary fill" data-i="save" id="saveClip">保存素材</button>
+        <button id="saveDraft" data-i="save" hidden>保存草稿</button>
+        <button class="primary fill" id="exportPack" data-i="export" hidden>导出 Combat 配装</button>
+      </div>
+    </section>
+  </div>
+  <footer class="row">
+    <span class="signal"></span>
+    <output id="message" class="fill" aria-live="polite">准备就绪</output>
+    <button id="cancel" class="danger" hidden>取消操作</button>
+    <span class="full storage">本机素材库 &nbsp;·&nbsp; IndexedDB</span>
+  </footer>
+</dialog>
