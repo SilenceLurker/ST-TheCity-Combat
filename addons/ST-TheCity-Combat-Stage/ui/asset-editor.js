@@ -104,7 +104,7 @@ export class AssetEditor {
             if (!saved || !this.confirm()) return;
             this.reset();
             this.reference.reset(saved.id);
-            this.write({ ...saved, pose: 'attack', sheet: true, cols: 4, rows: 2, order: frameOrder(8), loop: false });
+            this.write({ ...saved, pose: 'attack', sheet: true, cols: 4, rows: 2, order: frameOrder(8), fps: 8, loop: false });
             this.renderCatalog();
             app.tab('generate');
             app.view(false);

@@ -340,6 +340,7 @@ try {
     await open();
     await fill('name', '守桥人');
     await fill('bind', 'role-7');
+    await fill('fps', '1');
     await loc('png').setInputFiles([file('1.png', fixtures.red), file('2.png', fixtures.blue)]);
     await expectMsg('预览已更新');
     await loc('strip').locator('button').first().click();
@@ -355,6 +356,7 @@ try {
     assert.equal(await loc('bind').inputValue(), 'role-7');
     assert.equal(await loc('pose').inputValue(), 'attack');
     assert.equal(await loc('count').inputValue(), '8');
+    assert.equal(await loc('fps').inputValue(), '8');
     assert.match(await loc('prompt').textContent(), /identity reference/);
     const selected = await loc('portraitChoice').inputValue();
     assert.match(selected, /^[a-f0-9]{20}$/);
