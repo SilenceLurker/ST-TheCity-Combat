@@ -132,7 +132,7 @@ class Studio {
 
     busy(on) {
         for (const id of ['inputs', 'saveDraft', 'exportPack', 'backup', 'readProject', 'remove',
-            'fresh', 'background', 'auto', 'sync', 'mini']) this.$(id).disabled = on;
+            'fresh', 'background', 'auto', 'sync', 'mini', 'importTab', 'generateTab', 'draftTab']) this.$(id).disabled = on;
         this.$('saveClip').disabled = on || !this.art.clip;
         for (const id of ['items', 'strip', 'edits', 'progress']) this.$(id).inert = on;
         this.$('cancel').hidden = !on || !this.job?.cancellable;
@@ -196,6 +196,7 @@ class Studio {
         $('local').hidden = name !== 'import';
         $('layoutTitle').textContent = name === 'generate' ? '出图排列' : 'PNG 排列';
         $('sequence').textContent = name === 'generate' ? '单图' : '单图 / 序列';
+        this.art.prompt();
         this.root.querySelector('.scroll').scrollTop = 0;
     }
 
@@ -237,6 +238,8 @@ class Studio {
         if (chatChanged) {
             this.cancel('聊天已切换，旧请求的结果会被丢弃');
             this.$('token').value = '';
+            this.art.reference.reset('none');
+            this.art.prompt();
         }
         this.roster();
         if (this.live) this.view(true);
@@ -249,14 +252,15 @@ class Studio {
         pressed($('preview'), !live);
         $('roundInfo').hidden = !live;
         $('progress').hidden = $('filmEditor').hidden = live;
+        const reference = !live && !this.art.clip ? this.art.reference.pending?.preview : null;
         const m = this.art.clip?.meta;
         $('caption').textContent = live
             ? battle ? '第 ' + battle.round + ' 回合 · ' + (this.connection.preview ? '示例' : battle.ended ? '战斗结束' : '已同步') : '等待战斗开始'
-            : m ? (m.name || '未命名') + ' · ' + POSES[m.pose] : '占位预览';
+            : m ? (m.name || '未命名') + ' · ' + POSES[m.pose] : reference ? '参考立绘 · ' + reference.meta.name : '占位预览';
         $('roundInfo').textContent = battle ? battle.units.length + ' 人 · ' + battle.cues.length + ' 次可识别行动' : '暂无战局';
         this.art.onFrame(0, false, true);
         if (this.opened) void this.player.show({ live, battle, catalog: this.catalog, background: this.background,
-            clip: this.art.clip, autoplay: !matchMedia('(prefers-reduced-motion: reduce)').matches }).catch(this.error);
+            clip: this.art.clip ?? reference, autoplay: !matchMedia('(prefers-reduced-motion: reduce)').matches }).catch(this.error);
     }
 
     windowMode(mini) {

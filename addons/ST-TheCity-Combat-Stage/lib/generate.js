@@ -1,7 +1,8 @@
 import { aborted, check, choice, integer, POSES } from './common.js';
 import { draftInstructions, parseDraft } from './drafts.js';
-import { fromBase64 } from './library.js';
+import { fromBase64, toBase64 } from './library.js';
 import { MAX_BYTES, normalizeGenerated } from './media.js';
+import { aspectRatio, isAction, referenceSource, referenceWorkflow } from './reference.js';
 
 const ACTIONS = {
     portrait: 'single full-body standing portrait, three-quarter view',
@@ -18,8 +19,13 @@ export function promptFor(options) {
     const { pose, sheet, name, brief } = options;
     check(Object.hasOwn(POSES, pose), '请先选择素材类型');
     const description = String(brief || '').trim();
-    check(description.length > 0 && description.length <= 2400, '请填写画面描述，最多 2400 字符');
+    const referenced = isAction(pose) && options.reference;
+    check((referenced || description.length > 0) && description.length <= 2400, '请填写画面描述，最多 2400 字符');
     const lines = ['Original 2D game art, crisp silhouette, no typography, no watermark, no UI.'];
+    if (referenced) {
+        lines.push('Use the attached portrait as the identity reference for every frame. Keep exactly the same character, ' +
+            'face, hairstyle, proportions, outfit, equipment, colors and art style. Change only the pose and expression for the action.');
+    }
     if (sheet) {
         const cols = integer(options.cols, '列数', 1, 64), rows = integer(options.rows, '行数', 1, 64);
         check(cols * rows > 1 && cols * rows <= 64, '精灵图请设置 2 至 64 格');
@@ -36,7 +42,7 @@ export function promptFor(options) {
         lines.push(options.key ? 'Flat uniform background ' + options.key + ' for chroma keying, no shadows, avoid that color on the character.'
             : 'Transparent background with alpha, no checker pattern, no scenery.');
     }
-    return lines.concat(description).join('\n');
+    return lines.concat(description).filter(Boolean).join('\n');
 }
 
 function secureUrl(text, base) {
@@ -48,11 +54,18 @@ function secureUrl(text, base) {
     return url;
 }
 
-export function endpoint(text) {
+export function endpoint(text, reference = false) {
     const url = secureUrl(text.trim());
     check(!url.search, '接口地址不能包含查询参数，密钥请填在独立输入框');
     if (url.pathname === '/') url.pathname = '/v1/images/generations';
     else if (/\/v1\/?$/.test(url.pathname)) url.pathname = url.pathname.replace(/\/$/, '') + '/images/generations';
+    if (reference) {
+        check(/\/images\/(generations|edits)\/?$/.test(url.pathname),
+            '有立绘时请填写 /v1、/images/generations 或 /images/edits 地址');
+        url.pathname = url.pathname.replace(/\/images\/(generations|edits)\/?$/, '/images/edits');
+    } else if (/\/images\/edits\/?$/.test(url.pathname)) {
+        url.pathname = url.pathname.replace(/\/edits\/?$/, '/generations');
+    }
     return url;
 }
 
@@ -114,11 +127,53 @@ async function withHost(signal, call) {
     }
 }
 
+async function tavernEdit(context, { size, reference }, prompt, signal) {
+    const sd = { ...context?.extensionSettings?.sd };
+    const source = referenceSource(sd);
+    check(typeof context?.getRequestHeaders === 'function', '当前酒馆版本无法发送参考图请求');
+    if (size !== 'auto') [sd.width, sd.height] = size.split('x').map(Number);
+    const positive = [sd.prompt_prefix?.trim(), prompt].filter(Boolean).join('\n');
+    const post = async (path, payload, limit = Math.ceil(MAX_BYTES * 1.4)) => {
+        aborted(signal);
+        const response = await fetch(path, { method: 'POST', headers: context.getRequestHeaders(),
+            body: JSON.stringify(payload), credentials: 'same-origin', redirect: 'error', signal });
+        const json = await readResponse(response, limit);
+        try { return JSON.parse(await json.text()); }
+        catch { throw new Error('酒馆返回的参考图响应格式无效'); }
+    };
+    let png;
+    if (source === 'openrouter') {
+        check(sd.model && sd.model !== 'N/A', '请在酒馆选择支持图片输入和输出的 OpenRouter 模型');
+        const data = await toBase64(reference);
+        const result = await post('/api/openrouter/image/generate', {
+            model: sd.model, aspect_ratio: aspectRatio(sd.width, sd.height),
+            prompt: [{ type: 'text', text: positive }, { type: 'image_url', image_url: { url: 'data:image/png;base64,' + data } }],
+        });
+        png = result?.image;
+    } else {
+        const runpod = sd.comfy_type === 'runpod_serverless';
+        const url = runpod ? sd.comfy_runpod_url : sd.comfy_url;
+        check(url && sd.comfy_workflow, '请在酒馆选择 ComfyUI 连接和带图片输入的工作流');
+        const workflow = await post('/api/sd/comfy/workflow', { file_name: sd.comfy_workflow }, 4 * 1024 * 1024);
+        aborted(signal);
+        const graph = referenceWorkflow(workflow, sd, positive, await toBase64(reference));
+        const result = await post(runpod ? '/api/sd/comfyrunpod/generate' : '/api/sd/comfy/generate',
+            { url, prompt: JSON.stringify({ prompt: graph }) });
+        png = result?.data;
+    }
+    aborted(signal);
+    check(png, '酒馆未返回图片，请确认所选模型或工作流支持参考图');
+    return normalizeGenerated(fromBase64(png), signal);
+}
+
 export async function generateImage(context, settings, prompt, signal) {
-    const { provider, size } = settings;
+    const { provider, size, reference } = settings;
     choice(size, ['auto', '512x512', '768x768', '1024x1024', '1536x1024', '1024x1536', '1344x768', '768x1344'], '画布尺寸');
     aborted(signal);
+    if (reference != null) check(reference instanceof Blob && reference.type === 'image/png' &&
+        reference.size > 0 && reference.size <= MAX_BYTES, '立绘参考图无效');
     if (provider === 'tavern') {
+        if (reference) return withHost(signal, () => tavernEdit(context, settings, prompt, signal));
         const commands = context?.SlashCommandParser?.commands;
         const command = commands?.imagine ?? commands?.sd;
         check(typeof command?.callback === 'function', '请启用酒馆自带的图像生成扩展，并先配置可用的生图源');
@@ -129,14 +184,23 @@ export async function generateImage(context, settings, prompt, signal) {
         return resolveImage(result, location.href, signal, true);
     }
     check(provider === 'independent', '请指定生图入口');
-    const url = endpoint(settings.url);
+    const url = endpoint(settings.url, Boolean(reference));
     const model = settings.model.trim();
     check(model.length && model.length <= 180, '请填写独立接口的模型名');
-    const headers = { 'Content-Type': 'application/json' };
+    const headers = {};
     if (settings.token.trim()) headers.Authorization = 'Bearer ' + settings.token.trim();
     const request = { model, prompt, n: 1 };
     if (size !== 'auto') request.size = size;
-    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(request),
+    let body;
+    if (reference) {
+        body = new FormData();
+        for (const [key, value] of Object.entries(request)) body.set(key, value);
+        body.set('image', reference, 'portrait.png');
+    } else {
+        headers['Content-Type'] = 'application/json';
+        body = JSON.stringify(request);
+    }
+    const response = await fetch(url, { method: 'POST', headers, body,
         credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal });
     if (response.headers.get('Content-Type')?.startsWith('image/')) {
         return normalizeGenerated(await readResponse(response, MAX_BYTES), signal);

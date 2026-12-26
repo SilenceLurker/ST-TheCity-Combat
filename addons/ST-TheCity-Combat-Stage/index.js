@@ -22,6 +22,7 @@ async function init() {
     let generation = 0, studio, pending, db;
     const connection = {
         battle: null, auto: false,
+        get imageSource() { return context()?.extensionSettings?.sd?.source; },
         async host() {
             const ctx = context();
             check(ctx, '酒馆生成功能需要在 SillyTavern 中打开');

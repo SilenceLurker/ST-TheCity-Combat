@@ -2,7 +2,7 @@
   "name": "ST-TheCity-Combat-Stage",
   "display_name": "都市战斗 · 演出工坊",
   "description": "为都市战斗引擎制作立绘、PNG 动作、战场背景和可编辑的双规则角色草稿。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "Wx-2025",
   "minSillyTavernVersion": "1.12.0",
   "requires": [],

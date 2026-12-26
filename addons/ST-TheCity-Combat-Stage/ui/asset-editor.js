@@ -2,6 +2,7 @@ import { el, icon, options, pressed } from './dom.js';
 import { aborted, check, download, integer, LOOPS, POSES, uid } from '../lib/common.js';
 import { decodeClip, drawFrame, exportFrame, exportSheet, frameOrder, orderedFiles, prepareClip, slot, validateMeta } from '../lib/media.js';
 import { endpoint, generateImage, promptFor } from '../lib/generate.js';
+import { PortraitPicker } from './portrait-picker.js';
 
 export class AssetEditor {
     constructor(app) {
@@ -9,6 +10,7 @@ export class AssetEditor {
         const { $, run, status } = app;
         this.$ = $;
         options($('pose'), Object.entries(POSES));
+        this.reference = new PortraitPicker(this);
         this.reset();
         $('art').addEventListener('input', e => {
             if (['name', 'bind', 'pose', 'fps', 'loop', 'scale', 'count', 'cols', 'rows', 'useKey', 'key', 'tolerance'].includes(e.target.id)) {
@@ -97,6 +99,17 @@ export class AssetEditor {
         };
         $('url').oninput = () => { $('token').value = ''; };
         $('makeImage').onclick = () => this.generate();
+        $('animatePortrait').onclick = () => {
+            const saved = app.catalog.find(m => m.id === this.selected && m.pose === 'portrait');
+            if (!saved || !this.confirm()) return;
+            this.reset();
+            this.reference.reset(saved.id);
+            this.write({ ...saved, pose: 'attack', sheet: true, cols: 4, rows: 2, order: frameOrder(8), loop: false });
+            this.renderCatalog();
+            app.tab('generate');
+            app.view(false);
+            status('已引用「' + saved.name + '」的立绘 · 可选择动作和帧数');
+        };
     }
 
     confirm() { return !this.dirty || confirm('当前素材尚未保存，放弃这次编辑？'); }
@@ -112,7 +125,10 @@ export class AssetEditor {
     }
 
     reset() {
+        this.reference.reset();
         this.release();
+        this.$('unit').value = '';
+        this.$('brief').value = '';
         this.write({ pose: 'portrait', name: '', bind: '', sheet: false, cols: 4, rows: 2, fps: 8,
             tolerance: 45, scale: 100, loop: true, key: '', order: frameOrder(8) });
     }
@@ -178,8 +194,6 @@ export class AssetEditor {
         $('dropHint').textContent = this.sheet ? '从左到右、从上到下切分，最多 64 格' : '多张图片按文件名中的数字排序';
         const independent = $('provider').value === 'independent';
         $('independent').hidden = !independent;
-        $('costHint').textContent = independent ? '点击一次请求一张图。按你配置的独立服务计费，不自动重试。'
-            : '使用酒馆当前生图配置，结果会存入酒馆图库，聊天中不发图。';
         const m = this.clip?.meta;
         $('details').textContent = m ? m.order.length + ' 帧 · ' + m.dimensions[0].width + ' × ' + m.dimensions[0].height +
             ' px · ' + (m.bytes / 1048576).toFixed(2) + ' MiB' : (background ? '背景会居中裁切至 16∶9。' : '建议角色面向右侧，脚底对齐。敌方立绘会自动镜像。');
@@ -189,7 +203,10 @@ export class AssetEditor {
 
     prompt() {
         const { $ } = this;
-        try { $('prompt').textContent = promptFor({ ...this.settings(true), brief: $('brief').value }); }
+        this.reference.sync();
+        $('animatePortrait').hidden = $('pose').value !== 'portrait' ||
+            !this.app.catalog.some(m => m.id === this.selected && m.pose === 'portrait');
+        try { $('prompt').textContent = promptFor({ ...this.settings(true), brief: $('brief').value, reference: Boolean(this.reference.pending) }); }
         catch (error) { $('prompt').textContent = error.message; }
     }
 
@@ -263,15 +280,19 @@ export class AssetEditor {
 
     generate() {
         const { app, $ } = this;
+        this.prompt();
+        if (this.reference.error) return app.status(this.reference.error, 'error');
         if (!this.confirm()) return;
         app.run('生成中，请勿重复提交…', async signal => {
             const input = this.settings(true);
             validateMeta(input, 1, true);
-            const prompt = promptFor({ ...input, brief: $('brief').value });
+            const reference = await this.reference.value(signal);
+            aborted(signal);
+            const prompt = promptFor({ ...input, brief: $('brief').value, reference: Boolean(reference) });
             const prefs = { provider: $('provider').value, size: $('size').value, model: $('model').value.trim() };
             if (prefs.provider === 'independent') prefs.url = endpoint($('url').value).href;
             const host = prefs.provider === 'tavern' ? await app.host() : null;
-            const png = await generateImage(host, { ...prefs, token: $('token').value }, prompt, signal);
+            const png = await generateImage(host, { ...prefs, token: $('token').value, reference }, prompt, signal);
             aborted(signal);
             await this.load(input, [png], signal, null, true);
             await app.db.setOption('generator', prefs);
@@ -280,6 +301,7 @@ export class AssetEditor {
 
     renderCatalog() {
         const { app, $ } = this;
+        this.prompt();
         $('amount').textContent = app.catalog.length;
         $('remove').hidden = !this.selected;
         const container = $('items');
@@ -298,6 +320,7 @@ export class AssetEditor {
                     const files = await app.db.files(m.id);
                     check(files, '素材已被删除，请重新打开工坊');
                     await this.load(m, files, signal, m.id, false);
+                    $('brief').value = '';
                     app.tab('import');
                 }, true);
             };

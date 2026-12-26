@@ -130,7 +130,8 @@ export class DraftEditor {
             const checked = typeof bridge?.validateEncounterAssets === 'function';
             if (checked) await bridge.validateEncounterAssets(pack, d.mode);
             saveJson(pack, d.name + '_' + d.mode + '_Combat配装');
-            status((checked ? 'Combat 校验通过' : '工坊校验通过，当前没有 Combat 校验接口') + ' · 请在解耦卡中选择「载入本场 JSON」');
+            status(checked ? 'Combat 校验通过 · 请在解耦卡中选择「载入本场 JSON」'
+                : '已导出配装 · 仅通过工坊校验，本场载入需 Combat 1.1.0 桥接和配套解耦卡');
         });
     }
 

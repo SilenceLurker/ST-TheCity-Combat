@@ -8,8 +8,8 @@ $manifest = Get-Content -LiteralPath (Join-Path $source 'manifest.json') -Raw -E
 $files = @(
     'manifest.json', 'index.js',
     'lib/battle.js', 'lib/common.js', 'lib/drafts.js', 'lib/generate.js',
-    'lib/library.js', 'lib/media.js', 'lib/player.js', 'lib/scenery.js',
-    'ui/asset-editor.js', 'ui/dom.js', 'ui/draft-editor.js', 'ui/studio.js',
+    'lib/library.js', 'lib/media.js', 'lib/player.js', 'lib/reference.js', 'lib/scenery.js',
+    'ui/asset-editor.js', 'ui/dom.js', 'ui/draft-editor.js', 'ui/portrait-picker.js', 'ui/studio.js',
     'ui/workshop.css', 'ui/workshop.html'
 )
 foreach ($file in $files) {

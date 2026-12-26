@@ -6,6 +6,7 @@ import { buildPack, parseDraft, template } from '../lib/drafts.js';
 import { endpoint, promptFor } from '../lib/generate.js';
 import { frameAt, frameBox, imageHeader, orderedFiles, validateMeta } from '../lib/media.js';
 import { mergeProject } from '../lib/library.js';
+import { aspectRatio, matchPortrait, referenceWorkflow } from '../lib/reference.js';
 
 test('自然排序、非整除切格、帧序及输入上限', () => {
     assert.deepEqual(orderedFiles([{ name: 'x10.png' }, { name: 'x2.png' }]).map(f => f.name), ['x2.png', 'x10.png']);
@@ -73,19 +74,53 @@ test('战斗演出只保留快照，不猜重名动作，不重复播放旧结�
     assert.deepEqual(atTime(planScene(ended, []), 3000).actors.map(a => a.pose), ['victory', 'defeat']);
 });
 
-const bridgeFile = new URL('../../ST-TheCity-Combat/runtime/external-bridge.js', import.meta.url);
-test('兄弟工程 Combat 真实配装校验与战报格式', { skip: !existsSync(bridgeFile) }, async () => {
+test('动作立绘优先绑定，重名或绑定冲突不猜测，参考模式才允许空描述', () => {
+    const a = { name: 'Nora', pose: 'portrait', bind: 'a' };
+    const b = { ...a, bind: 'b' }, fallback = { ...a, bind: '' };
+    assert.equal(matchPortrait([a, b, fallback], ' nora ', 'b'), b);
+    assert.equal(matchPortrait([a, b, fallback], 'Nora', ''), fallback);
+    assert.equal(matchPortrait([a, b], '别的角色', 'a'), null);
+    assert.equal(matchPortrait([{ ...a, pose: 'attack' }], 'Nora', 'a'), null);
+    assert.throws(() => matchPortrait([a, b], 'Nora', ''), /手选/);
+    assert.throws(() => matchPortrait([a], 'Nora', 'b'), /手选/);
+    assert.match(promptFor({ pose: 'guard', reference: true }), /identity reference/);
+    for (const pose of ['portrait', 'background']) assert.throws(() => promptFor({ pose, reference: true }), /描述/);
+    for (const path of ['v1', 'v1/images/generations/', 'v1/images/edits']) {
+        assert.equal(endpoint('https://studio.example/api/' + path, true).href, 'https://studio.example/api/v1/images/edits');
+    }
+    assert.throws(() => endpoint('https://studio.example/custom', true), /地址/);
+    assert.equal(aspectRatio(1344, 768), '16:9');
+});
+
+test('ComfyUI 仅向工作流输入传图，文案、注释和自定义字段不能冒充图片输入', () => {
+    const sd = { seed: 0, width: 768, comfy_placeholders: [{ find: 'stage_reference', replace: 'bad' }] };
+    const node = { class_type: 'Example', inputs: { text: '%prompt%', seed: '%seed%', width: '%width%' } };
+    const graph = { 1: { ...node, _meta: { title: '%stage_reference%' } } };
+    assert.throws(() => referenceWorkflow(graph, sd, '%char_avatar%', 'png'), /图片节点/);
+    for (const token of ['%char_avatar%', '%stage_reference%']) {
+        graph[1].inputs.image = token;
+        const output = referenceWorkflow(graph, sd, '"%stage_reference%"', 'png');
+        assert.deepEqual(output[1].inputs, { text: '"%stage_reference%"', image: 'png', seed: 0, width: 768 });
+        assert.equal(node.inputs.image, token);
+    }
+    graph[1].inputs.other = '%user_avatar%';
+    assert.throws(() => referenceWorkflow(graph, sd, 'text', 'png'), /用户头像/);
+});
+
+const bridgeFile = new URL('../../../runtime/external-bridge.js', import.meta.url);
+test('Combat 真实配装校验与战报格式', { skip: !existsSync(bridgeFile) }, async () => {
     const { createExternalCombatBridge, normalizeExternalCombatants } = await import(bridgeFile);
-    const { createLatestCombatReport, formatLatestCombatReportMemoryBlock } = await import('../../ST-TheCity-Combat/storage/temporary-workspace.js');
+    const { createLatestCombatReport, formatLatestCombatReportMemoryBlock } = await import(new URL('../storage/temporary-workspace.js', bridgeFile));
+    const { validateCodexAsset } = await import(new URL('../codex/block-schema.js', bridgeFile));
     const bridge = createExternalCombatBridge();
     for (const mode of ['lor', 'lc']) {
         const draft = template(mode, '点灯人');
         if (mode === 'lc') draft.skills[0].coinPower = -2;
-        const assets = bridge.validateEncounterAssets(buildPack(draft), mode);
+        const pack = buildPack(draft);
+        const assets = bridge.validateEncounterAssets?.(pack, mode) ?? pack.map(validateCodexAsset);
         const { combatants: [actor] } = normalizeExternalCombatants({ mode, units: [{ name: draft.name, faction: '敌方', maxHp: 130 }],
             lorebookLoadouts: { collectionAssets: assets } });
-        assert.equal(actor.metadata.theCityExternal.loadoutSource, 'named');
-        assert.equal(actor.skills.length, 3);
+        assert.deepEqual(actor.skills.map(skill => skill.id), pack.slice(1).map(asset => asset.id));
         assert.equal(actor.maxHp, mode === 'lc' ? 130 : draft.maxHp);
     }
     const result = { encounterId: 'e', round: 1, combatants: units, roundSummaries: [

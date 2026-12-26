@@ -11,7 +11,7 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
     args: ['--disable-background-networking', '--no-first-run'] });
 const p = await browser.newPage({ viewport: { width: 1440, height: 920 }, acceptDownloads: true });
 p.setDefaultTimeout(5500);
-const errors = [], api = [];
+const errors = [], api = [], hostApi = [];
 let mode = 'b64', png;
 p.on('pageerror', e => { errors.push(e.message); console.log('Page error', e.stack); });
 p.on('dialog', d => void d.accept());
@@ -20,13 +20,28 @@ await p.route('**/*', async route => {
     const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
     if (u.origin === 'https://studio.example' || u.origin === 'https://image.example') {
         if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
-        api.push({ url: u.href, auth: req.headers().authorization, data: req.postDataJSON() });
+        const type = req.headers()['content-type'];
+        const data = type?.startsWith('multipart/form-data')
+            ? await new Response(req.postDataBuffer(), { headers: { 'content-type': type } }).formData() : req.postDataJSON();
+        api.push({ url: u.href, auth: req.headers().authorization, data });
         if (u.hostname === 'image.example') return route.fulfill({ body: Buffer.from(png, 'base64'), contentType: 'image/png', headers: cors });
         if (mode === 'fail') return route.fulfill({ status: 503, body: 'failure', headers: cors });
-        const data = mode === 'url' ? { url: 'https://image.example/asset.png' } : { b64_json: png };
-        return route.fulfill({ json: { data: [data] }, headers: cors });
+        const result = mode === 'url' ? { url: 'https://image.example/asset.png' } : { b64_json: png };
+        return route.fulfill({ json: { data: [result] }, headers: cors });
     }
     if (u.origin !== 'http://stage.test') return route.abort();
+    if (u.pathname.startsWith('/api/')) {
+        const data = req.postDataJSON();
+        hostApi.push({ path: u.pathname, csrf: req.headers()['x-csrf-token'], data });
+        if (u.pathname === '/api/openrouter/image/generate') return route.fulfill({ json: { image: png } });
+        if (u.pathname === '/api/sd/comfy/workflow') {
+            const graph = { 1: { class_type: 'Text', inputs: { text: '%prompt%', width: '%width%' } } };
+            if (data.file_name === 'ref.json') graph[2] = { class_type: 'Image', inputs: { image: '%stage_reference%' } };
+            return route.fulfill({ json: JSON.stringify(graph) });
+        }
+        if (u.pathname === '/api/sd/comfy/generate') return route.fulfill({ json: { data: png } });
+        return route.abort();
+    }
     if (u.pathname === '/scripts/user.js') return route.fulfill({ contentType: 'text/javascript', body: 'export const getCurrentUserHandle = () => window.account;' });
     if (u.pathname === '/script.js') return route.fulfill({ contentType: 'text/javascript', body: 'export const isGenerating = () => false;' });
     const path = u.pathname.slice(1);
@@ -35,6 +50,7 @@ await p.route('**/*', async route => {
 });
 await p.addInitScript(draft => {
     window.account = localStorage.getItem('account') || 'tester';
+    window.sd = { source: 'auto', model: 'test', width: 768, height: 1344 };
     window.calls = [];
     window.role = draft;
     const hooks = new Map();
@@ -44,6 +60,8 @@ await p.addInitScript(draft => {
         validateEncounterAssets: assets => { window.lastPack = assets; return assets; },
     };
     window.SillyTavern = { getContext: () => ({
+        extensionSettings: { sd: window.sd },
+        getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-CSRF-Token': 'local-test' }),
         eventTypes: { CHAT_CHANGED: 'changed', APP_READY: 'ready' },
         eventSource: { on: (key, listener) => hooks.set(key, listener) },
         SlashCommandParser: { commands: { imagine: { callback: async (args, prompt) => {
@@ -117,7 +135,11 @@ try {
             c.fillStyle = '#00ff00'; c.fillRect(0, 0, 24, 24); c.fillStyle = '#0000ff'; c.fillRect(2, 2, 4, 4);
         });
         window.response = 'data:image/png;base64,' + sheet;
-        return { red: solid('#ff0000'), blue: solid('#0000ff'), sheet, keyed };
+        const split = make(33, 32, c => {
+            c.fillStyle = '#ff0000'; c.fillRect(0, 0, 16, 32);
+            c.fillStyle = '#0000ff'; c.fillRect(16, 0, 17, 32);
+        });
+        return { red: solid('#ff0000'), blue: solid('#0000ff'), sheet, keyed, split };
     });
     png = fixtures.blue;
     await fill('name', '雨鸦');
@@ -314,6 +336,150 @@ try {
     await screen('手机预览');
     await click('close');
     console.log('PASS 5v5、1v7、战报回放、自动小窗、切换聊天、移动端');
+    await p.setViewportSize({ width: 1440, height: 920 });
+    await open();
+    await fill('name', '守桥人');
+    await fill('bind', 'role-7');
+    await loc('png').setInputFiles([file('1.png', fixtures.red), file('2.png', fixtures.blue)]);
+    await expectMsg('预览已更新');
+    await loc('strip').locator('button').first().click();
+    await click('right');
+    await click('saveClip');
+    await expectMsg('已保存');
+    await click('animatePortrait');
+    await loc('portraitPreview').waitFor();
+    assert.match(await loc('caption').textContent(), /参考立绘 · 守桥人/);
+    assert.deepEqual(await pixel(), [0, 0, 255, 255]);
+    assert.ok(await loc('saveClip').isDisabled());
+    assert.equal(await loc('name').inputValue(), '守桥人');
+    assert.equal(await loc('bind').inputValue(), 'role-7');
+    assert.equal(await loc('pose').inputValue(), 'attack');
+    assert.equal(await loc('count').inputValue(), '8');
+    assert.match(await loc('prompt').textContent(), /identity reference/);
+    const selected = await loc('portraitChoice').inputValue();
+    assert.match(selected, /^[a-f0-9]{20}$/);
+    const referencePixel = () => loc('portraitPreview').evaluate(c => Array.from(c.getContext('2d').getImageData(72, 84, 1, 1).data));
+    assert.deepEqual(await referencePixel(), [0, 0, 255, 255]);
+    await select('provider', 'tavern');
+    await click('makeImage');
+    await expectMsg('无法传入立绘');
+    assert.equal(hostApi.length, 0);
+    assert.equal(await p.evaluate(() => window.calls.length), 0);
+    await p.evaluate(() => { window.sd.source = 'openrouter'; });
+    await select('size', '1344x768');
+    await click('makeImage');
+    await expectMsg('预览已更新');
+    assert.equal(hostApi.length, 1);
+    assert.equal(hostApi[0].path, '/api/openrouter/image/generate');
+    assert.equal(hostApi[0].csrf, 'local-test');
+    assert.equal(hostApi[0].data.aspect_ratio, '16:9');
+    assert.equal(hostApi[0].data.prompt[1].image_url.url, 'data:image/png;base64,' + fixtures.blue);
+    assert.match(hostApi[0].data.prompt[0].text, /4 columns and 2 rows/);
+    assert.equal(await p.evaluate(() => window.sd.width), 768);
+    await click('saveClip');
+    await expectMsg('已保存');
+    await click('fresh');
+    await click('generateTab');
+    await fill('name', '守桥人');
+    await fill('bind', 'role-7');
+    await select('pose', 'guard');
+    await loc('portraitPreview').waitFor();
+    assert.equal(await loc('portraitChoice').inputValue(), 'auto');
+    await p.evaluate(() => { Object.assign(window.sd, { source: 'comfy', comfy_url: 'http://localhost:8188', comfy_workflow: 'plain.json' }); });
+    await click('makeImage');
+    await expectMsg('图片节点');
+    assert.equal(hostApi.length, 2);
+    assert.deepEqual(hostApi[1].data, { file_name: 'plain.json' });
+    await p.evaluate(() => { window.sd.comfy_workflow = 'ref.json'; });
+    await click('makeImage');
+    await expectMsg('预览已更新');
+    assert.equal(hostApi.length, 4);
+    assert.equal(hostApi[3].path, '/api/sd/comfy/generate');
+    const graph = JSON.parse(hostApi[3].data.prompt).prompt;
+    assert.equal(graph[2].inputs.image, fixtures.blue);
+    assert.equal(graph[1].inputs.width, 1344);
+    assert.match(graph[1].inputs.text, /raise guard/);
+    assert.equal(await p.evaluate(() => window.calls.length), 0);
+    console.log('PASS 立绘首帧调序、快捷动作、同名匹配、酒馆两条图生图路径、拒绝无图降级');
+    await fill('bind', 'role-8');
+    await loc('referenceHint').filter({ hasText: '手选' }).waitFor();
+    assert.ok(await loc('makeImage').isDisabled());
+    await select('portraitChoice', selected);
+    await loc('portraitPreview').waitFor();
+    await select('provider', 'independent');
+    await fill('url', 'https://studio.example/v1/images/generations');
+    await fill('model', 'demo');
+    await fill('token', 'test-secret');
+    await loc('portraitFile').setInputFiles(file('private.png', fixtures.red));
+    await loc('referenceHint').filter({ hasText: '临时立绘' }).waitFor();
+    assert.deepEqual(await referencePixel(), [255, 0, 0, 255]);
+    mode = 'b64';
+    const before = api.length;
+    await click('makeImage');
+    await expectMsg('预览已更新');
+    assert.equal(api.length, before + 1);
+    const edit = api.at(-1);
+    assert.equal(edit.url, 'https://studio.example/v1/images/edits');
+    assert.equal(edit.auth, 'Bearer test-secret');
+    assert.equal(edit.data.get('image').name, 'portrait.png');
+    assert.equal(edit.data.get('model'), 'demo');
+    assert.equal(edit.data.get('n'), '1');
+    assert.equal(Buffer.from(await edit.data.get('image').arrayBuffer()).toString('base64'), fixtures.red);
+    assert.match(edit.data.get('prompt'), /identity reference/);
+    mode = 'fail';
+    await click('makeImage');
+    await expectMsg('503');
+    assert.equal(api.length, before + 2);
+    await loc('portraitFile').setInputFiles(file('corrupt.png', 'AA=='));
+    await loc('referenceHint').filter({ hasText: '不完整' }).waitFor();
+    assert.ok(await loc('makeImage').isDisabled());
+    assert.equal(await loc('portraitPreview').isVisible(), false);
+    await select('portraitChoice', 'none');
+    await fill('brief', '普通防守');
+    mode = 'b64';
+    await click('makeImage');
+    await expectMsg('预览已更新');
+    assert.equal(api.at(-1).url, 'https://studio.example/v1/images/generations');
+    assert.doesNotMatch(api.at(-1).data.prompt, /identity reference/);
+    await select('portraitChoice', selected);
+    await loc('portraitPreview').waitFor();
+    await p.setViewportSize({ width: 390, height: 844 });
+    await loc('portraitPreview').scrollIntoViewIfNeeded();
+    assert.ok(await loc('studio').evaluate(d => d.scrollWidth <= d.offsetWidth));
+    await screen('手机立绘参考');
+    await p.evaluate(() => window.onChatChange());
+    assert.ok(await loc('portraitPreview').isHidden());
+    assert.equal(await loc('token').inputValue(), '');
+    await select('pose', 'background');
+    assert.ok(await loc('reference').isHidden());
+    await p.setViewportSize({ width: 1440, height: 920 });
+    await click('fresh');
+    await fill('name', '远灯');
+    await grid(2, 1, 2);
+    await loc('png').setInputFiles(file('split.png', fixtures.split));
+    await expectMsg('预览已更新');
+    await loc('strip').locator('button').first().click();
+    await click('cut');
+    await click('saveClip');
+    await expectMsg('已保存');
+    await click('animatePortrait');
+    await loc('portraitPreview').waitFor();
+    assert.match(await loc('referenceHint').textContent(), /17 × 32/);
+    assert.deepEqual(await referencePixel(), [0, 0, 255, 255]);
+    await click('fresh');
+    await click('generateTab');
+    await select('pose', 'idle');
+    await loc('portraitFile').setInputFiles(file('private.png', fixtures.red));
+    await loc('portraitPreview').waitFor();
+    await loc('name').pressSequentially('Hero');
+    await loc('name').blur();
+    assert.equal(await loc('portraitChoice').inputValue(), 'temp');
+    await select('pose', 'defeat');
+    assert.equal(await loc('portraitChoice').inputValue(), 'temp');
+    await fill('name', 'Someone else');
+    assert.ok(await loc('portraitPreview').isHidden());
+    await click('close');
+    console.log('PASS 独立编辑请求的 PNG、临时立绘、无自动重试、纯文字切换、换聊天清空与手机布局');
     assert.deepEqual(errors, []);
 } catch(error) {
     await screen('failed');

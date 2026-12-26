@@ -80,6 +80,7 @@
               <label>单位 ID（可选）<input id="bind" maxlength="160" placeholder="同名时指定"></label>
               <label>从当前战局选取<select id="unit"></select></label>
             </div>
+            <button id="animatePortrait" data-i="film" hidden>用这张立绘生成动作</button>
             <div class="rule"></div>
             <div class="row">
               <strong id="layoutTitle">PNG 排列</strong>
@@ -121,9 +122,23 @@
                 </div>
                 <p>浏览器直连兼容接口，需要允许跨域请求。密钥仅随生成请求发送。</p>
               </section>
-              <label>画面描述<textarea id="brief" maxlength="2400" rows="4" placeholder="写下角色外貌、动作与画风，或描述战场的光线和远景…"></textarea></label>
+              <section id="reference" hidden aria-label="动作参考图">
+                <div class="row">
+                  <label class="fill" for="portraitChoice">立绘参考</label>
+                  <button class="link" id="pickPortrait" data-i="import">临时 PNG</button>
+                  <input id="portraitFile" type="file" accept=".png,image/png" hidden>
+                </div>
+                <div class="row">
+                  <canvas width="144" height="168" id="portraitPreview" aria-label="本次将发送的立绘" hidden></canvas>
+                  <div class="fill">
+                    <select id="portraitChoice" aria-describedby="referenceHint"></select>
+                    <p id="referenceHint" role="status"></p>
+                  </div>
+                </div>
+              </section>
+              <label><span id="briefLabel">画面描述</span><textarea id="brief" maxlength="2400" rows="4" placeholder="写下角色外貌、动作与画风，或描述战场的光线和远景…"></textarea></label>
               <details><summary>查看本次提示词</summary><pre id="prompt"></pre></details>
-              <button class="secondary" id="makeImage" data-i="star">生成一张并预览</button>
+              <button class="secondary" id="makeImage" data-i="star"><span id="generateLabel">生成一张并预览</span></button>
               <p id="costHint">使用酒馆当前生图配置，结果会存入酒馆图库，聊天中不发图。</p>
             </section>
             <div class="rule"></div>
